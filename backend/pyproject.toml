@@ -1,0 +1,43 @@
+[project]
+name = "rent-agent-backend"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.12,<5",
+    "chromadb>=1.1,<2",
+    "DrissionPage>=4.1,<5",
+    "fastapi>=0.115,<1",
+    "filelock>=3.16,<5",
+    "httpx[socks]>=0.28,<1",
+    "mcp>=1.25,<2",
+    "psutil>=7,<8",
+    "pydantic>=2,<3",
+    "pydantic-settings>=2,<3",
+    "pymysql[rsa]>=1.1,<2",
+    "pypdf>=5,<7",
+    "python-dotenv>=1,<2",
+    "python-multipart>=0.0.20,<1",
+    "redis>=5,<8",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = [
+    "anyio>=4,<5",
+    "pytest>=8,<10",
+    "ruff>=0.11,<1",
+    "ty>=0.0.1,<0.1",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM"]
+
+[tool.ty.src]
+include = ["app", "evals"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

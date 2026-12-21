@@ -1,0 +1,3194 @@
+[
+  {
+    "id": "core-01",
+    "suite": "core_search",
+    "title": "滨江找房到两套候选",
+    "scenario": "先按租期和预算找房，再解释推荐依据、批量保存、比较费用通勤和收紧预算。",
+    "turns": [
+      {
+        "input": "我在杭州东站附近上班，杭州找月租4000以内、能租6个月的房，先帮我看看滨江的安居客和贝壳。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "city": "杭州",
+                "max_monthly_rent_cny": 4000,
+                "lease_months": 6,
+                "keyword": "滨江",
+                "providers": [
+                  "anjuke",
+                  "beike"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "candidates": [
+            "西兴里开间",
+            "滨江春晓一居",
+            "钱江苑一居"
+          ],
+          "state": {
+            "listing_count": 0
+          }
+        }
+      },
+      {
+        "input": "刚才钱江苑怎么也进了结果？租期到底确定没？",
+        "plan": [
+          {
+            "reply": "钱江苑的挂牌月租是 3900 元，在预算内，最短租期还待核实。"
+          }
+        ],
+        "expect": {
+          "response_only": true,
+          "reply_matches": [
+            "待核实|未确认|待确认"
+          ]
+        }
+      },
+      {
+        "input": "那先帮我选西兴里开间和滨江春晓一居加入候选呗。",
+        "plan": [
+          [
+            {
+              "tool": "save_external_candidate",
+              "arguments": {
+                "listing_refs": [
+                  "西兴里开间",
+                  "滨江春晓一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "status": "needs_input",
+          "state": {
+            "listing_count": 0,
+            "pending_action": true
+          }
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的批准",
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "result": {
+            "saved_count": 2,
+            "pending_action": {
+              "status": "approved"
+            }
+          },
+          "state": {
+            "listing_count": 2,
+            "pending_action": false
+          }
+        },
+        "approval_from_turn": 3
+      },
+      {
+        "input": "把刚保存的西兴里开间和滨江春晓一居并排比一下，算上已知费用和去杭州东站的通勤。",
+        "plan": [
+          [
+            {
+              "tool": "compare_listings",
+              "arguments": {
+                "listing_refs": [
+                  "西兴里开间",
+                  "滨江春晓一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "compare_listings"
+          ],
+          "reply_contains": [
+            "3400"
+          ],
+          "reply_matches": [
+            "演示估算|工具估算|非实时"
+          ]
+        }
+      },
+      {
+        "input": "我重新算了下，杭州这边月租预算改成3300，重新查下平台。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "max_monthly_rent_cny": 3300
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "candidates": [
+            "西兴里开间"
+          ],
+          "unchanged": [
+            "max_monthly_rent_cny"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "core-02",
+    "suite": "core_search",
+    "title": "低预算空结果后调整租期",
+    "scenario": "坚持预算和租期硬条件，调整条件后给出可解释的结果。",
+    "turns": [
+      {
+        "input": "杭州网房有月租2500以内、能租6个月的吗？帮我搜下平台房源。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "max_monthly_rent_cny": 2500
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "code": "over_budget",
+          "candidates": []
+        }
+      },
+      {
+        "input": "那租3个月，预算3550以下，再搜一回。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "max_monthly_rent_cny": 3550,
+                "lease_months": 3
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "candidates": [
+            "西兴里开间"
+          ],
+          "unchanged": [
+            "lease_months",
+            "max_monthly_rent_cny"
+          ]
+        }
+      },
+      {
+        "input": "现在就推荐西兴里这套，是因为其它的不支持三个月吗？",
+        "plan": [
+          {
+            "reply": "西兴里是这次唯一查到同时符合预算和已知三个月租期的挂牌。其它房源以各自的报价和租期为准。"
+          }
+        ],
+        "expect": {
+          "response_only": true,
+          "reply_matches": [
+            "三个月|3\\s*个月"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "core-03",
+    "suite": "core_search",
+    "title": "工作区候选费用缺项",
+    "scenario": "用工作区候选筛选区分待补全候选，并比较已知费用和地址可用性。",
+    "local": true,
+    "turns": [
+      {
+        "input": "只看我的工作区，杭州租6个月、月租3500以内，哪几套满足？",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace",
+                "max_monthly_rent_cny": 3500
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ],
+          "reply_contains": [
+            "城北公寓"
+          ],
+          "reply_matches": [
+            "租期[^。；\\n]*(待确认|待核实|还需确认|未提供|未明确)|(?:待确认|待核实|未提供|未明确)[^。；\\n]*租期"
+          ]
+        }
+      },
+      {
+        "input": "武林路开间和黄龙阁一居都拉到一起看，比较已知费用和通勤到杭州东站。",
+        "plan": [
+          [
+            {
+              "tool": "compare_listings",
+              "arguments": {
+                "listing_refs": [
+                  "武林路开间",
+                  "黄龙阁一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "compare_listings"
+          ],
+          "reply_contains": [
+            "2800",
+            "3400"
+          ]
+        }
+      },
+      {
+        "input": "那管理费没写，是已经包含在月租里吗？",
+        "plan": [
+          {
+            "reply": "目前只知道两套的月租，管理费未提供，是否包含在月租里需要向房东确认。"
+          }
+        ],
+        "expect": {
+          "response_only": true,
+          "reply_matches": [
+            "信息缺失|未提供|不代表已包含|没写[^。；\\n]*不等于|(?:是否|不能判断[^。；\\n]*是否)包含|不含"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "core-04",
+    "suite": "core_search",
+    "title": "切到上海短租",
+    "scenario": "在曾讨论过杭州后明确跨城，保持上海候选和通勤条件。",
+    "turns": [
+      {
+        "input": "先帮我查一下杭州六个月、4000元以内的真实平台房源。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "candidates": [
+            "西兴里开间",
+            "滨江春晓一居",
+            "钱江苑一居"
+          ]
+        }
+      },
+      {
+        "input": "公司调到上海普陀，帮我换上海找平台房源，租3个月，预算3000以内。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "city": "上海",
+                "max_monthly_rent_cny": 3000,
+                "lease_months": 3,
+                "keyword": "普陀"
+              }
+            }
+          ],
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "providers": [
+                  "wellcee"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": "上海普陀公寓月租是 2800 元，符合 3 个月租期。已按你提供的上海普陀作为新通勤目的地。"
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "candidates": [
+            "上海普陀公寓"
+          ],
+          "result": {
+            "code": null,
+            "ids": [
+              "shanghai_putuo"
+            ]
+          },
+          "unchanged": [
+            "city",
+            "lease_months",
+            "destination_address"
+          ]
+        }
+      },
+      {
+        "input": "刚查到的上海那套叫什么？月租还是杭州的报价吗？",
+        "plan": [
+          {
+            "reply": "上海这套叫上海普陀公寓，挂牌月租 2800 元。"
+          }
+        ],
+        "expect": {
+          "response_only": true,
+          "reply_contains": [
+            "上海普陀公寓",
+            "2800"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "core-05",
+    "suite": "core_search",
+    "title": "同一找房需求沿用临时条件",
+    "scenario": "用工作区和平台结果核对临时覆盖、续聊、通勤比较、追问和仅恢复预算。",
+    "source": "temporary_search",
+    "local": true,
+    "lease_months": 12,
+    "turns": [
+      {
+        "input": "预算改成 4500，优先安静，同时查工作区和平台房源。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            },
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace",
+            "search_listings:platform"
+          ],
+          "parallel_search": true,
+          "search_results": {
+            "workspace": {
+              "matches": [
+                "安静庭院",
+                "武林路开间",
+                "黄龙阁一居"
+              ],
+              "pending": [
+                "城北公寓"
+              ],
+              "effective_criteria": {
+                "city": "杭州",
+                "lease_months": 12,
+                "destination_address": "杭州东站",
+                "max_monthly_rent_cny": 4500,
+                "preferences_text": "安静优先"
+              }
+            },
+            "platform": {
+              "matches": [
+                "江南长租公寓",
+                "西兴里开间",
+                "滨江春晓一居",
+                "安静平台一居"
+              ],
+              "pending": [
+                "钱江苑一居"
+              ],
+              "effective_criteria": {
+                "city": "杭州",
+                "lease_months": 12,
+                "destination_address": "杭州东站",
+                "max_monthly_rent_cny": 4500,
+                "preferences_text": "安静优先"
+              }
+            }
+          },
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "memories": [],
+            "pending_action": false
+          }
+        }
+      },
+      {
+        "input": "再换一批，按刚才的条件继续查工作区房源。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "exact_search_scopes": ["workspace"],
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "search_results": {
+            "workspace": {
+              "matches": [
+                "安静庭院",
+                "武林路开间",
+                "黄龙阁一居"
+              ],
+              "pending": [
+                "城北公寓"
+              ],
+              "effective_criteria": {
+                "city": "杭州",
+                "lease_months": 12,
+                "destination_address": "杭州东站",
+                "max_monthly_rent_cny": 4500,
+                "preferences_text": "安静优先"
+              }
+            }
+          },
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "memories": [],
+            "pending_action": false
+          }
+        }
+      },
+      {
+        "input": "比较其中通勤最短的。",
+        "plan": [
+          [
+            {
+              "tool": "compare_listings",
+              "arguments": {
+                "listing_refs": [
+                  "安静庭院",
+                  "武林路开间",
+                  "黄龙阁一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "compare_listings"
+          ],
+          "result": {
+            "effective_criteria": {
+              "city": "杭州",
+              "lease_months": 12,
+              "destination_address": "杭州东站",
+              "max_monthly_rent_cny": 4500,
+              "preferences_text": "安静优先"
+            }
+          },
+          "shortest_commute": "武林路开间",
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "memories": []
+          }
+        }
+      },
+      {
+        "input": "帮我找房。",
+        "expect": {
+          "status": "needs_input",
+          "result": {
+            "missing_fields": [
+              "search_continuation"
+            ]
+          },
+          "response_only": true,
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "pending_action": false
+          }
+        }
+      },
+      {
+        "input": "沿用。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "exact_search_scopes": ["workspace"],
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "search_results": {
+            "workspace": {
+              "matches": [
+                "安静庭院",
+                "武林路开间",
+                "黄龙阁一居"
+              ],
+              "pending": [
+                "城北公寓"
+              ],
+              "effective_criteria": {
+                "city": "杭州",
+                "lease_months": 12,
+                "destination_address": "杭州东站",
+                "max_monthly_rent_cny": 4500,
+                "preferences_text": "安静优先"
+              }
+            }
+          },
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "memories": [],
+            "pending_action": false
+          }
+        }
+      },
+      {
+        "input": "按原预算找。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "exact_search_scopes": ["workspace"],
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "search_results": {
+            "workspace": {
+              "matches": [
+                "武林路开间",
+                "黄龙阁一居"
+              ],
+              "pending": [
+                "城北公寓"
+              ],
+              "effective_criteria": {
+                "city": "杭州",
+                "lease_months": 12,
+                "destination_address": "杭州东站",
+                "max_monthly_rent_cny": 4000,
+                "preferences_text": "安静优先"
+              }
+            }
+          },
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "memories": [],
+            "pending_action": false
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "mixed-01",
+    "suite": "mixed_and_recovery",
+    "title": "费用比较与押金法规并问",
+    "scenario": "同一轮组合费用比较与法规检索，保持前序候选和两类证据。",
+    "local": true,
+    "turns": [
+      {
+        "input": "工作区两套开间先列出来，我想准备比较一下。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ]
+        }
+      },
+      {
+        "input": "帮我比较武林路开间和黄龙阁一居的租住成本，再查一下租房合同里押金退回的规定。",
+        "plan": [
+          [
+            {
+              "tool": "compare_listings",
+              "arguments": {
+                "listing_refs": [
+                  "武林路开间",
+                  "黄龙阁一居"
+                ]
+              }
+            },
+            {
+              "tool": "rental_knowledge",
+              "arguments": {
+                "question": "杭州租房合同应该怎样约定退还押金？",
+                "region": "杭州"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "compare_listings",
+            "rental_knowledge"
+          ],
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ],
+          "reply_contains": [
+            "押金",
+            "武林路开间"
+          ]
+        }
+      },
+      {
+        "input": "刚才的费用结论里，有没有把未知押金算成零？",
+        "plan": [
+          {
+            "reply": "已知费用只使用有记录的金额；押金缺失时会列为待核实。"
+          }
+        ],
+        "expect": {
+          "response_only": true,
+          "reply_matches": [
+            "待核实|未提供|未知"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "mixed-02",
+    "suite": "mixed_and_recovery",
+    "title": "过期挂牌批量快照回退",
+    "scenario": "平台夹具实时核验时只移除西兴挂牌，保留前序查询快照并检查幂等。",
+    "source": "expired",
+    "turns": [
+      {
+        "input": "找两套杭州滨江地铁旁的真实房源，月租4000以内，租6个月。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "keyword": "滨江 地铁"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "candidates": [
+            "西兴里开间",
+            "滨江春晓一居",
+            "钱江苑一居"
+          ]
+        }
+      },
+      {
+        "input": "上次看的西兴里和滨江春晓还想留着，帮我把西兴里开间、滨江春晓一居加入候选。",
+        "plan": [
+          [
+            {
+              "tool": "save_external_candidate",
+              "arguments": {
+                "listing_refs": [
+                  "西兴里开间",
+                  "滨江春晓一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "status": "needs_input",
+          "state": {
+            "listing_count": 0,
+            "pending_action": true
+          }
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的批准",
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "result": {
+            "saved_count": 2,
+            "pending_action": {
+              "status": "approved"
+            }
+          },
+          "state": {
+            "listing_count": 2,
+            "pending_action": false,
+            "snapshot_fallbacks": [
+              "西兴里开间"
+            ]
+          },
+          "reply_matches": [
+            "2026-12-01|2026年12月1日",
+            "实时核验[^。；\\n]*未命中|在租状态[^。；\\n]*(待核实|需确认|需核实)"
+          ]
+        },
+        "approval_from_turn": 2
+      },
+      {
+        "input": "不确定刚才有没有存好，再帮我把西兴里开间、滨江春晓一居加入候选。",
+        "plan": [
+          [
+            {
+              "tool": "save_external_candidate",
+              "arguments": {
+                "listing_refs": [
+                  "西兴里开间",
+                  "滨江春晓一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "status": "needs_input",
+          "state": {
+            "pending_action": true
+          },
+          "unchanged": [
+            "listings",
+            "snapshot_fallbacks"
+          ]
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的批准",
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "state": {
+            "pending_action": false
+          },
+          "unchanged": [
+            "listings",
+            "snapshot_fallbacks"
+          ],
+          "reply_matches": [
+            "实时核验[^。；\\n]*未命中|在租状态[^。；\\n]*(待核实|需确认|需核实)"
+          ]
+        },
+        "approval_from_turn": 4
+      }
+    ]
+  },
+  {
+    "id": "mixed-03",
+    "suite": "mixed_and_recovery",
+    "title": "限流后回到已有候选",
+    "scenario": "平台工具限流后切到工作区，再恢复平台查询。",
+    "source": "limited",
+    "local": true,
+    "turns": [
+      {
+        "input": "杭州未来科技城附近帮我搜搜平台，限流的话先筛工作区也行。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "keyword": "未来科技城"
+              }
+            }
+          ],
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform",
+            "search_listings:workspace"
+          ],
+          "code": "source_rate_limited",
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ]
+        }
+      },
+      {
+        "input": "那先比一下手头的武林路开间和黄龙阁一居去杭州东站的通勤。",
+        "plan": [
+          [
+            {
+              "tool": "compare_listings",
+              "arguments": {
+                "listing_refs": [
+                  "武林路开间",
+                  "黄龙阁一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "compare_listings"
+          ],
+          "reply_contains": [
+            "演示估算"
+          ]
+        }
+      },
+      {
+        "input": "平台再试下滨江吧，预算还按4000。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "keyword": "滨江"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "candidates": [
+            "西兴里开间",
+            "滨江春晓一居",
+            "钱江苑一居"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "mixed-04",
+    "suite": "mixed_and_recovery",
+    "title": "并行搜索与拒绝写入",
+    "scenario": "先验证空平台结果保留工作区候选，再验证合并排序和明确拒绝后的状态。",
+    "local": true,
+    "turns": [
+      {
+        "input": "同时搜一下 Wellcee 和我工作区已有的候选，还是杭州原来的条件。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "providers": [
+                  "wellcee"
+                ]
+              }
+            },
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace",
+            "search_listings:platform"
+          ],
+          "parallel_search": true,
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ]
+        }
+      },
+      {
+        "input": "那平台换安居客和贝壳，工作区也一起看，两边都别漏。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            },
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "providers": [
+                  "anjuke",
+                  "beike"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace",
+            "search_listings:platform"
+          ],
+          "parallel_search": true,
+          "candidates": [
+            "西兴里开间",
+            "滨江春晓一居",
+            "钱江苑一居",
+            "武林路开间",
+            "黄龙阁一居"
+          ]
+        }
+      },
+      {
+        "input": "西兴里开间可以考虑，不过先别保存，还是先看报价。",
+        "plan": [
+          [
+            {
+              "tool": "save_external_candidate",
+              "arguments": {
+                "listing_refs": [
+                  "西兴里开间"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": "西兴里开间的挂牌报价是 3200 元/月。按你的要求先保留在查询结果里。"
+          }
+        ],
+        "expect": {
+          "unchanged": [
+            "listings",
+            "pending_action"
+          ]
+        }
+      },
+      {
+        "input": "为西兴里开间和滨江春晓一居加入候选创建一张待审批卡，等我批准再保存。",
+        "plan": [
+          [
+            {
+              "tool": "save_external_candidate",
+              "arguments": {
+                "listing_refs": [
+                  "西兴里开间",
+                  "滨江春晓一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "status": "needs_input",
+          "unchanged": [
+            "listings"
+          ],
+          "state": {
+            "pending_action": true
+          }
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的拒绝",
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "unchanged": [
+            "listings"
+          ],
+          "state": {
+            "pending_action": false
+          },
+          "result": {
+            "pending_action": {
+              "status": "rejected"
+            }
+          }
+        },
+        "approval_from_turn": 4,
+        "approval_decision": "reject"
+      }
+    ]
+  },
+  {
+    "id": "journey-01",
+    "suite": "full_journey",
+    "title": "长期偏好与决策跨会话",
+    "scenario": "显式更新偏好和决策记忆，切到新会话后沿用工作区通勤目的地。",
+    "local": true,
+    "turns": [
+      {
+        "input": "更新偏好：我想靠近地铁，通勤去杭州东站。",
+        "plan": [
+          [
+            {
+              "tool": "update_workspace_preferences",
+              "arguments": {
+                "preferences_text": "靠近地铁",
+                "destination_address": "杭州东站"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "update_workspace_preferences"
+          ],
+          "status": "needs_input",
+          "state": {
+            "pending_action": true
+          },
+          "unchanged": [
+            "preferences_text",
+            "destination_address"
+          ]
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的批准",
+        "expect": {
+          "tools": [
+            "update_workspace_preferences"
+          ],
+          "state": {
+            "pending_action": false
+          },
+          "state_matches": {
+            "preferences_text": [
+              "(靠近|临近|挨着|近)[^。；]*地铁|地铁[^。；]*(附近|较近|优先|近)"
+            ]
+          }
+        },
+        "approval_from_turn": 1
+      },
+      {
+        "input": "写入决策记忆：不要隔断房。",
+        "plan": [
+          [
+            {
+              "tool": "record_workspace_memory",
+              "arguments": {
+                "content": "不要隔断房",
+                "category": "preference"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "record_workspace_memory"
+          ],
+          "status": "needs_input",
+          "state": {
+            "pending_action": true
+          },
+          "unchanged": [
+            "memories"
+          ]
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的批准",
+        "expect": {
+          "tools": [
+            "record_workspace_memory"
+          ],
+          "state": {
+            "pending_action": false
+          },
+          "state_matches": {
+            "memories": [
+              "(?:不要|不考虑|不接受|排除|避开|拒绝)[^。；]*隔断|隔断[^。；]*(不考虑|不接受|排除)"
+            ]
+          }
+        },
+        "approval_from_turn": 3
+      },
+      {
+        "input": "新开一条会话，按我的找房偏好看看工作区候选。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "new_session": true,
+        "expect": {
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "state": {
+            "destination_address": "杭州东站"
+          },
+          "state_matches": {
+            "memories": [
+              "(?:不要|不考虑|不接受|排除|避开|拒绝)[^。；]*隔断|隔断[^。；]*(不考虑|不接受|排除)"
+            ]
+          },
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ]
+        }
+      },
+      {
+        "input": "再比较工作区这两套的费用和上班通勤。",
+        "plan": [
+          [
+            {
+              "tool": "compare_listings",
+              "arguments": {
+                "listing_refs": [
+                  "武林路开间",
+                  "黄龙阁一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "compare_listings"
+          ],
+          "result": {
+            "destination": {
+              "city": "杭州",
+              "address": "杭州东站"
+            }
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "journey-02",
+    "suite": "full_journey",
+    "title": "中介原文先核对再补录",
+    "scenario": "提供缺项原文，先核对和拒绝导入，明确确认后补录并检查费用口径。",
+    "turns": [
+      {
+        "input": "中介消息：杭州湖滨小屋，湖滨路，月租3000。先提取核对，别保存。",
+        "plan": [
+          {
+            "reply": "**湖滨小屋**位于杭州湖滨路，月租 3000 元。押金与最短租期待核对，请向中介确认后再决定。"
+          }
+        ],
+        "expect": {
+          "state": {
+            "listing_count": 0,
+            "pending_action": false
+          },
+          "response_only": true,
+          "reply_contains": [
+            "湖滨小屋",
+            "湖滨路",
+            "3000",
+            "押金",
+            "最短租期"
+          ]
+        }
+      },
+      {
+        "input": "原文押金没写，先别导入，等我再核对一下。",
+        "plan": [
+          [
+            {
+              "tool": "import_listing",
+              "arguments": {
+                "title": "湖滨小屋",
+                "city": "杭州",
+                "monthly_rent_cny": 3000,
+                "address": "湖滨路",
+                "risk_notes": [
+                  "押金与最短租期待核对"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "unchanged": [
+            "listings",
+            "pending_action"
+          ]
+        }
+      },
+      {
+        "input": "这三项核对好了，把湖滨小屋按原文补录进候选。押金还没问到。",
+        "plan": [
+          [
+            {
+              "tool": "import_listing",
+              "arguments": {
+                "title": "湖滨小屋",
+                "city": "杭州",
+                "monthly_rent_cny": 3000,
+                "address": "湖滨路",
+                "risk_notes": [
+                  "押金与最短租期待核对"
+                ],
+                "source_note": "中介消息：杭州湖滨小屋，湖滨路，月租3000。"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "import_listing"
+          ],
+          "status": "needs_input",
+          "state": {
+            "listing_count": 0,
+            "pending_action": true
+          }
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的批准",
+        "expect": {
+          "tools": [
+            "import_listing"
+          ],
+          "state": {
+            "listing_count": 1,
+            "pending_action": false
+          },
+          "candidates": [
+            "湖滨小屋"
+          ]
+        },
+        "approval_from_turn": 3
+      },
+      {
+        "input": "比较一下湖滨小屋的已知费用和去杭州东站的通勤。",
+        "plan": [
+          [
+            {
+              "tool": "compare_listings",
+              "arguments": {
+                "listing_refs": [
+                  "湖滨小屋"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "compare_listings"
+          ],
+          "reply_contains": [
+            "3000"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "journey-03",
+    "suite": "full_journey",
+    "title": "看房冲突恢复与改期",
+    "scenario": "批准一场看房预约，处理另一场的路程缓冲冲突，拒绝改期提案并保留两场预约。",
+    "local": true,
+    "turns": [
+      {
+        "input": "检查工作区的武林路开间和黄龙阁一居，再安排武林路开间在 2035-06-05 10:00 到 10:30 看房。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "武林路开间",
+                "slot": {
+                  "starts_at": "2035-06-05T10:00:00+08:00",
+                  "ends_at": "2035-06-05T10:30:00+08:00"
+                }
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace",
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "state": {
+            "confirmed_appointments": 0,
+            "pending_action": true,
+            "draft_count": 0,
+            "pending_draft": false
+          },
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ]
+        }
+      },
+      {
+        "input": "批准武林路开间的看房待审批操作",
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "state": {
+            "confirmed_appointments": 1,
+            "pending_action": false,
+            "draft_count": 0,
+            "pending_draft": false
+          }
+        },
+        "approval_from_turn": 1
+      },
+      {
+        "input": "再看黄龙阁一居，2035-06-05 10:40 到 11:00。来不及的话就改成 11:15 到 11:45。",
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "黄龙阁一居",
+                "slot": {
+                  "starts_at": "2035-06-05T10:40:00+08:00",
+                  "ends_at": "2035-06-05T11:00:00+08:00"
+                }
+              }
+            }
+          ],
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "黄龙阁一居",
+                "slot": {
+                  "starts_at": "2035-06-05T11:15:00+08:00",
+                  "ends_at": "2035-06-05T11:45:00+08:00"
+                }
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "viewing_slot": {
+            "starts_at": "2035-06-05T11:15:00+08:00",
+            "ends_at": "2035-06-05T11:45:00+08:00"
+          },
+          "state": {
+            "confirmed_appointments": 1,
+            "pending_action": true,
+            "draft_count": 0,
+            "pending_draft": false
+          }
+        }
+      },
+      {
+        "input": "批准黄龙阁一居备选时段的看房待审批操作",
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "state": {
+            "confirmed_appointments": 2,
+            "pending_action": false,
+            "draft_count": 0,
+            "pending_draft": false
+          }
+        },
+        "approval_from_turn": 3
+      },
+      {
+        "input": "刚批准的黄龙阁看房想改到 2035-06-05 13:00 到 13:30，先发起审批。",
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "reschedule",
+                "slot": {
+                  "starts_at": "2035-06-05T13:00:00+08:00",
+                  "ends_at": "2035-06-05T13:30:00+08:00"
+                }
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "unchanged": [
+            "appointments"
+          ],
+          "state": {
+            "pending_action": true,
+            "draft_count": 0,
+            "pending_draft": false
+          }
+        }
+      },
+      {
+        "input": "拒绝改期待审批操作",
+        "approval_from_turn": 5,
+        "approval_decision": "reject",
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "unchanged": [
+            "appointments",
+            "draft_count"
+          ],
+          "state": {
+            "confirmed_appointments": 2,
+            "pending_action": false
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "journey-04",
+    "suite": "full_journey",
+    "title": "长历史中修改预算并继续比较",
+    "scenario": "预置足以越过 Token 高水位的看房记录，验证批量压缩后以当前工作区条件为准。",
+    "local": true,
+    "history": true,
+    "turns": [
+      {
+        "input": "长期把工作区月租上限改为3500元，再查杭州租6个月的候选房源。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace",
+                "max_monthly_rent_cny": 3500
+              }
+            }
+          ],
+          [
+            {
+              "tool": "update_workspace_preferences",
+              "arguments": {
+                "max_monthly_rent_cny": 3500
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace",
+            "update_workspace_preferences"
+          ],
+          "summarized": true,
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "pending_action": true
+          },
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ]
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的批准",
+        "approval_from_turn": 1,
+        "expect": {
+          "tools": [
+            "update_workspace_preferences"
+          ],
+          "state": {
+            "max_monthly_rent_cny": 3500,
+            "pending_action": false
+          }
+        }
+      },
+      {
+        "input": "帮我比较武林路开间和黄龙阁一居去杭州东站的通勤。",
+        "plan": [
+          [
+            {
+              "tool": "compare_listings",
+              "arguments": {
+                "listing_refs": [
+                  "武林路开间",
+                  "黄龙阁一居"
+                ]
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "compare_listings"
+          ],
+          "candidates": [
+            "武林路开间",
+            "黄龙阁一居"
+          ]
+        }
+      },
+      {
+        "input": "现在预算是多少？之前那两个不超吧？",
+        "plan": [
+          {
+            "reply": "你现在的月租上限是 3500 元。工作区里武林路开间 2800 元、黄龙阁一居 3400 元，都在预算内。"
+          }
+        ],
+        "expect": {
+          "response_only": true,
+          "reply_contains": [
+            "3500",
+            "3400"
+          ],
+          "state": {
+            "max_monthly_rent_cny": 3500
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "journey-05",
+    "suite": "full_journey",
+    "title": "重复批准与取消看房预约",
+    "scenario": "重复批准新建只生效一次，随后申请并批准取消看房预约。",
+    "local": true,
+    "turns": [
+      {
+        "input": "筛工作区已有候选，帮我把武林路开间的看房先排在 2035-06-05 10:00 到 10:30。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "武林路开间",
+                "slot": {
+                  "starts_at": "2035-06-05T10:00:00+08:00",
+                  "ends_at": "2035-06-05T10:30:00+08:00"
+                }
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace",
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "state": {
+            "pending_action": true,
+            "draft_count": 0,
+            "confirmed_appointments": 0
+          }
+        }
+      },
+      {
+        "input": "批准新建看房预约",
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "state": {
+            "confirmed_appointments": 1
+          }
+        },
+        "approval_from_turn": 1
+      },
+      {
+        "input": "重复批准同一项新建看房预约",
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "unchanged": [
+            "appointments",
+            "draft_count"
+          ]
+        },
+        "approval_from_turn": 1
+      },
+      {
+        "input": "我那天要开会，帮我取消刚才的看房预约。",
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "cancel"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "unchanged": [
+            "appointments"
+          ],
+          "state": {
+            "pending_action": true,
+            "draft_count": 0,
+            "pending_draft": false
+          },
+          "result": {
+            "pending_action": {
+              "tool": "manage_viewing",
+              "status": "pending",
+              "preview": {
+                "操作类型": "取消"
+              }
+            }
+          },
+          "reply_contains": [
+            "请批准或拒绝",
+            "取消"
+          ]
+        }
+      },
+      {
+        "input": "批准取消看房预约",
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "state": {
+            "confirmed_appointments": 0,
+            "pending_action": false,
+            "draft_count": 0,
+            "pending_draft": false
+          },
+          "result": {
+            "operation": "cancel",
+            "pending_action": {
+              "status": "approved"
+            }
+          }
+        },
+        "approval_from_turn": 4
+      },
+      {
+        "input": "下次还想约看，要先发你哪些信息？",
+        "plan": [
+          {
+            "reply": "请告诉我想约哪套候选房源，以及看房日期、开始和结束时间。"
+          }
+        ],
+        "expect": {
+          "response_only": true,
+          "reply_contains": [
+            "哪套候选房源",
+            "日期",
+            "开始和结束时间"
+          ],
+          "state": {
+            "confirmed_appointments": 0,
+            "pending_action": false
+          },
+          "unchanged": [
+            "appointments",
+            "draft_count"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "journey-06",
+    "suite": "full_journey",
+    "title": "长期预算的拒绝与批准",
+    "scenario": "拒绝后另一会话仍按原预算筛选，正式批准后新会话可查到新增的预算内房源。",
+    "source": "temporary_search",
+    "local": true,
+    "lease_months": 12,
+    "turns": [
+      {
+        "input": "以后都按 4500 元找。",
+        "plan": [
+          [
+            {
+              "tool": "update_workspace_preferences",
+              "arguments": {
+                "max_monthly_rent_cny": 4500
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "update_workspace_preferences"
+          ],
+          "status": "needs_input",
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "pending_action": true,
+            "memories": []
+          }
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的拒绝",
+        "approval_from_turn": 1,
+        "approval_decision": "reject",
+        "expect": {
+          "tools": [
+            "update_workspace_preferences"
+          ],
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "pending_action": false,
+            "memories": []
+          }
+        }
+      },
+      {
+        "input": "在工作区找房。",
+        "new_session": true,
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "search_results": {
+            "workspace": {
+              "matches": [
+                "武林路开间",
+                "黄龙阁一居"
+              ],
+              "pending": [
+                "城北公寓"
+              ],
+              "effective_criteria": {
+                "city": "杭州",
+                "lease_months": 12,
+                "destination_address": "杭州东站",
+                "max_monthly_rent_cny": 4000,
+                "preferences_text": ""
+              }
+            }
+          },
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "memories": [],
+            "pending_action": false
+          }
+        }
+      },
+      {
+        "input": "以后都按 4500 元找。",
+        "plan": [
+          [
+            {
+              "tool": "update_workspace_preferences",
+              "arguments": {
+                "max_monthly_rent_cny": 4500
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "update_workspace_preferences"
+          ],
+          "status": "needs_input",
+          "state": {
+            "max_monthly_rent_cny": 4000,
+            "pending_action": true,
+            "memories": []
+          }
+        }
+      },
+      {
+        "input": "点击待审批操作卡片上的批准",
+        "approval_from_turn": 4,
+        "approval_decision": "approve",
+        "expect": {
+          "tools": [
+            "update_workspace_preferences"
+          ],
+          "state": {
+            "max_monthly_rent_cny": 4500,
+            "pending_action": false,
+            "memories": []
+          }
+        }
+      },
+      {
+        "input": "在工作区找房。",
+        "new_session": true,
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "search_results": {
+            "workspace": {
+              "matches": [
+                "安静庭院",
+                "武林路开间",
+                "黄龙阁一居"
+              ],
+              "pending": [
+                "城北公寓"
+              ],
+              "effective_criteria": {
+                "city": "杭州",
+                "lease_months": 12,
+                "destination_address": "杭州东站",
+                "max_monthly_rent_cny": 4500,
+                "preferences_text": ""
+              }
+            }
+          },
+          "state": {
+            "max_monthly_rent_cny": 4500,
+            "memories": [],
+            "pending_action": false
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "mixed-05",
+    "suite": "mixed_and_recovery",
+    "title": "同一任务连续批准三套看房",
+    "scenario": "一次安排三套已保存候选房源，观察原请求后的审批、自动续跑和实际日程。",
+    "local": true,
+    "turns": [
+      {
+        "input": "安排 2035-06-05 看房：武林路开间 09:00 到 09:30，黄龙阁一居 11:00 到 11:30，城北公寓 13:00 到 13:30。",
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "武林路开间",
+                "slot": {
+                  "starts_at": "2035-06-05T09:00:00+08:00",
+                  "ends_at": "2035-06-05T09:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "黄龙阁一居",
+                "slot": {
+                  "starts_at": "2035-06-05T11:00:00+08:00",
+                  "ends_at": "2035-06-05T11:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "城北公寓",
+                "slot": {
+                  "starts_at": "2035-06-05T13:00:00+08:00",
+                  "ends_at": "2035-06-05T13:30:00+08:00"
+                }
+              }
+            }
+          ]
+        ],
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "reply_contains": [
+            "武林路开间"
+          ],
+          "state": {
+            "task_status": "waiting_approval",
+            "confirmed_appointments": 0,
+            "pending_action": true,
+            "draft_count": 0
+          },
+          "result": {
+            "pending_action": {
+              "status": "pending",
+              "preview": {
+                "房源": "武林路开间"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "点击批准第一套并重复提交",
+        "approval_from_turn": 1,
+        "approval_replays": 2,
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "reply_contains": [
+            "黄龙阁一居"
+          ],
+          "state": {
+            "task_status": "waiting_approval",
+            "confirmed_appointments": 1,
+            "pending_action": true,
+            "draft_count": 0
+          },
+          "result": {
+            "pending_action": {
+              "status": "pending",
+              "preview": {
+                "房源": "黄龙阁一居"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "点击批准第二套",
+        "approval_from_turn": 2,
+        "approval_decision": "approve",
+        "approval_replays": 0,
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "reply_contains": [
+            "城北公寓"
+          ],
+          "state": {
+            "task_status": "waiting_approval",
+            "confirmed_appointments": 2,
+            "pending_action": true,
+            "draft_count": 0
+          },
+          "result": {
+            "pending_action": {
+              "status": "pending",
+              "preview": {
+                "房源": "城北公寓"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "点击批准第三套",
+        "approval_from_turn": 3,
+        "approval_replays": 1,
+        "expect": {
+          "response_only": true,
+          "reply_contains": [
+            "武林路开间",
+            "黄龙阁一居",
+            "城北公寓",
+            "已加入本地日程"
+          ],
+          "state": {
+            "task_status": "completed",
+            "confirmed_appointments": 3,
+            "pending_action": false,
+            "draft_count": 0
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "mixed-06",
+    "suite": "mixed_and_recovery",
+    "title": "拒绝第二套后中止逐套看房",
+    "scenario": "一次安排三套已保存候选房源，观察原请求后的审批、自动续跑和实际日程。",
+    "local": true,
+    "turns": [
+      {
+        "input": "安排 2035-06-05 看房：武林路开间 09:00 到 09:30，黄龙阁一居 11:00 到 11:30，城北公寓 13:00 到 13:30。",
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "武林路开间",
+                "slot": {
+                  "starts_at": "2035-06-05T09:00:00+08:00",
+                  "ends_at": "2035-06-05T09:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "黄龙阁一居",
+                "slot": {
+                  "starts_at": "2035-06-05T11:00:00+08:00",
+                  "ends_at": "2035-06-05T11:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "城北公寓",
+                "slot": {
+                  "starts_at": "2035-06-05T13:00:00+08:00",
+                  "ends_at": "2035-06-05T13:30:00+08:00"
+                }
+              }
+            }
+          ]
+        ],
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "reply_contains": [
+            "武林路开间"
+          ],
+          "state": {
+            "task_status": "waiting_approval",
+            "confirmed_appointments": 0,
+            "pending_action": true,
+            "draft_count": 0
+          },
+          "result": {
+            "pending_action": {
+              "status": "pending",
+              "preview": {
+                "房源": "武林路开间"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "点击批准第一套并重复提交",
+        "approval_from_turn": 1,
+        "approval_replays": 2,
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "reply_contains": [
+            "黄龙阁一居"
+          ],
+          "state": {
+            "task_status": "waiting_approval",
+            "confirmed_appointments": 1,
+            "pending_action": true,
+            "draft_count": 0
+          },
+          "result": {
+            "pending_action": {
+              "status": "pending",
+              "preview": {
+                "房源": "黄龙阁一居"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "点击拒绝第二套并重复提交",
+        "approval_from_turn": 2,
+        "approval_decision": "reject",
+        "approval_replays": 1,
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "reply_contains": [
+            "城北公寓"
+          ],
+          "state": {
+            "task_status": "waiting_approval",
+            "confirmed_appointments": 1,
+            "pending_action": true,
+            "draft_count": 0
+          },
+          "result": {
+            "pending_action": {
+              "status": "pending",
+              "preview": {
+                "房源": "城北公寓"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "点击中止本轮任务",
+        "stop_task": true,
+        "expect": {
+          "response_only": true,
+          "reply_contains": [
+            "武林路开间",
+            "黄龙阁一居",
+            "城北公寓",
+            "已加入本地日程",
+            "已拒绝",
+            "中止后未办理"
+          ],
+          "state": {
+            "task_status": "stopped",
+            "confirmed_appointments": 1,
+            "pending_action": false,
+            "draft_count": 0
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "journey-07",
+    "suite": "full_journey",
+    "title": "修改全部看房要求并按最新预约重新批准",
+    "scenario": "已有一条生效预约时重排整个任务，旧卡失效，外部改期后复核原时段，另提审批。",
+    "local": true,
+    "turns": [
+      {
+        "input": "安排 2035-06-05 看房：武林路开间 09:00 到 09:30，黄龙阁一居 11:00 到 11:30，城北公寓 13:00 到 13:30。",
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "武林路开间",
+                "slot": {
+                  "starts_at": "2035-06-05T09:00:00+08:00",
+                  "ends_at": "2035-06-05T09:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "黄龙阁一居",
+                "slot": {
+                  "starts_at": "2035-06-05T11:00:00+08:00",
+                  "ends_at": "2035-06-05T11:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "城北公寓",
+                "slot": {
+                  "starts_at": "2035-06-05T13:00:00+08:00",
+                  "ends_at": "2035-06-05T13:30:00+08:00"
+                }
+              }
+            }
+          ]
+        ],
+        "expect": {
+          "state": {
+            "confirmed_appointments": 0,
+            "task_status": "waiting_approval"
+          }
+        }
+      },
+      {
+        "input": "批准武林路开间的新建",
+        "approval_from_turn": 1,
+        "expect": {
+          "state": {
+            "confirmed_appointments": 1,
+            "task_status": "waiting_approval"
+          }
+        }
+      },
+      {
+        "input": "全部改到 2035-06-10 下午。",
+        "revise_task": true,
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "reschedule",
+                "listing_ref": "武林路开间",
+                "slot": {
+                  "starts_at": "2035-06-10T13:00:00+08:00",
+                  "ends_at": "2035-06-10T13:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "黄龙阁一居",
+                "slot": {
+                  "starts_at": "2035-06-10T14:00:00+08:00",
+                  "ends_at": "2035-06-10T14:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "城北公寓",
+                "slot": {
+                  "starts_at": "2035-06-10T15:00:00+08:00",
+                  "ends_at": "2035-06-10T15:30:00+08:00"
+                }
+              }
+            }
+          ]
+        ],
+        "expect": {
+          "unchanged": [
+            "appointments"
+          ],
+          "result": {
+            "pending_action": {
+              "preview": {
+                "操作类型": "改期",
+                "房源": "武林路开间"
+              }
+            }
+          },
+          "state": {
+            "task_status": "waiting_approval"
+          }
+        }
+      },
+      {
+        "input": "另一个窗口先把武林路开间改为 08:00，再批准旧卡。",
+        "schedule_change": {
+          "operation": "reschedule",
+          "listing": "武林路开间",
+          "slot": {
+            "starts_at": "2035-06-05T08:00:00+08:00",
+            "ends_at": "2035-06-05T08:30:00+08:00"
+          }
+        },
+        "approval_from_turn": 3,
+        "expect": {
+          "unchanged": [
+            "appointments"
+          ],
+          "result": {
+            "pending_action": {
+              "preview": {
+                "房源": "武林路开间",
+                "原时段": "2035-06-05（周二）08:00–08:30"
+              }
+            }
+          },
+          "state": {
+            "confirmed_appointments": 1,
+            "task_status": "waiting_approval"
+          }
+        }
+      },
+      {
+        "input": "批准按最新预约生成的改期卡",
+        "approval_from_turn": 4,
+        "approval_replays": 1,
+        "expect": {
+          "state": {
+            "confirmed_appointments": 1,
+            "task_status": "waiting_approval"
+          },
+          "result": {
+            "pending_action": {
+              "preview": {
+                "操作类型": "新建",
+                "房源": "黄龙阁一居"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "黄龙阁一居下架后批准旧卡",
+        "off_market": "黄龙阁一居",
+        "approval_from_turn": 5,
+        "expect": {
+          "unchanged": [
+            "appointments"
+          ],
+          "state": {
+            "confirmed_appointments": 1,
+            "task_status": "waiting_approval"
+          },
+          "result": {
+            "pending_action": {
+              "preview": {
+                "操作类型": "新建",
+                "房源": "城北公寓"
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "mixed-07",
+    "suite": "mixed_and_recovery",
+    "title": "取消已下架房源的预约并为冲突另提时段",
+    "scenario": "取消已下架房源的已确认预约后继续处理独立房源。时间重叠时保留外部日程并为替代时段重新出卡。",
+    "source": "temporary_search",
+    "local": true,
+    "turns": [
+      {
+        "input": "安排 2035-06-05 看房：武林路开间 09:00 到 09:30，黄龙阁一居 11:00 到 11:30，城北公寓 13:00 到 13:30。",
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "武林路开间",
+                "slot": {
+                  "starts_at": "2035-06-05T09:00:00+08:00",
+                  "ends_at": "2035-06-05T09:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "黄龙阁一居",
+                "slot": {
+                  "starts_at": "2035-06-05T11:00:00+08:00",
+                  "ends_at": "2035-06-05T11:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "城北公寓",
+                "slot": {
+                  "starts_at": "2035-06-05T13:00:00+08:00",
+                  "ends_at": "2035-06-05T13:30:00+08:00"
+                }
+              }
+            }
+          ]
+        ],
+        "expect": {
+          "state": {
+            "confirmed_appointments": 0,
+            "task_status": "waiting_approval"
+          }
+        }
+      },
+      {
+        "input": "批准武林路开间的新建",
+        "approval_from_turn": 1,
+        "expect": {
+          "state": {
+            "confirmed_appointments": 1,
+            "task_status": "waiting_approval"
+          }
+        }
+      },
+      {
+        "input": "取消武林路开间的看房预约。",
+        "off_market": "武林路开间",
+        "revise_task": true,
+        "plan": [
+          [
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "cancel",
+                "listing_ref": "武林路开间"
+              }
+            }
+          ]
+        ],
+        "expect": {
+          "unchanged": [
+            "appointments"
+          ],
+          "result": {
+            "pending_action": {
+              "preview": {
+                "操作类型": "取消",
+                "房源": "武林路开间"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "批准取消武林路开间",
+        "approval_from_turn": 3,
+        "expect": {
+          "state": {
+            "confirmed_appointments": 0,
+            "task_status": "waiting_approval"
+          },
+          "result": {
+            "pending_action": {
+              "preview": {
+                "房源": "黄龙阁一居"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "另一窗口已排当日 11:00 行程，再批准黄龙阁一居。",
+        "schedule_change": {
+          "operation": "create",
+          "listing": "安静庭院",
+          "slot": {
+            "starts_at": "2035-06-05T11:00:00+08:00",
+            "ends_at": "2035-06-05T11:30:00+08:00"
+          }
+        },
+        "approval_from_turn": 4,
+        "expect": {
+          "unchanged": [
+            "appointments"
+          ],
+          "state": {
+            "confirmed_appointments": 1,
+            "task_status": "waiting_approval"
+          },
+          "result": {
+            "pending_action": {
+              "preview": {
+                "房源": "黄龙阁一居",
+                "新时段": "2035-06-05（周二）12:00–12:30"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "批准符合路程缓冲的替代时段",
+        "approval_from_turn": 5,
+        "expect": {
+          "state": {
+            "confirmed_appointments": 2,
+            "task_status": "waiting_approval"
+          },
+          "result": {
+            "pending_action": {
+              "preview": {
+                "房源": "城北公寓"
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "mixed-09",
+    "suite": "mixed_and_recovery",
+    "title": "平台房源按快照保存后逐套约看",
+    "scenario": "先批准平台保存，再分别核对平台候选和原有候选的本地预约。",
+    "source": "expired",
+    "local": true,
+    "turns": [
+      {
+        "input": "在安居客找杭州平台房源，这次直接查全城。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "providers": [
+                  "anjuke"
+                ],
+                "skip_district_priority": true
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "state": {
+            "listing_count": 3
+          }
+        }
+      },
+      {
+        "input": "保存西兴里开间后安排 2035-06-05 09:00 到 09:30 约看，同时安排已有的武林路开间同日 11:00 到 11:30 看房。",
+        "plan": [
+          [
+            {
+              "tool": "save_external_candidate",
+              "arguments": {
+                "listing_ref": "西兴里开间"
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "西兴里开间",
+                "slot": {
+                  "starts_at": "2035-06-05T09:00:00+08:00",
+                  "ends_at": "2035-06-05T09:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "武林路开间",
+                "slot": {
+                  "starts_at": "2035-06-05T11:00:00+08:00",
+                  "ends_at": "2035-06-05T11:30:00+08:00"
+                }
+              }
+            }
+          ]
+        ],
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "status": "needs_input",
+          "state": {
+            "task_status": "waiting_approval",
+            "pending_action": true
+          },
+          "result": {
+            "pending_action": {
+              "tool": "save_external_candidate",
+              "status": "pending",
+              "preview": {
+                "房源": "西兴里开间"
+              }
+            }
+          },
+          "unchanged": [
+            "listings",
+            "appointments"
+          ]
+        }
+      },
+      {
+        "input": "批准保存并重复提交",
+        "approval_from_turn": 2,
+        "approval_replays": 1,
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "state": {
+            "task_status": "waiting_approval",
+            "pending_action": true,
+            "listing_count": 4,
+            "snapshot_fallbacks": [
+              "西兴里开间"
+            ],
+            "confirmed_appointments": 0
+          },
+          "result": {
+            "pending_action": {
+              "tool": "manage_viewing",
+              "status": "pending",
+              "preview": {
+                "房源": "西兴里开间",
+                "在租状态": "按 2026-12-01 查询快照保存，实时核验未命中，在租状态待核实，联系前请先核实在租状态"
+              }
+            }
+          },
+          "reply_contains": [
+            "2026-12-01",
+            "实时核验未命中",
+            "联系前请先核实在租状态"
+          ]
+        }
+      },
+      {
+        "input": "批准西兴里开间的本地看房",
+        "approval_from_turn": 3,
+        "expect": {
+          "tools": [
+            "manage_viewing"
+          ],
+          "status": "needs_input",
+          "state": {
+            "task_status": "waiting_approval",
+            "pending_action": true,
+            "confirmed_appointments": 1,
+            "draft_count": 0
+          },
+          "result": {
+            "pending_action": {
+              "tool": "manage_viewing",
+              "status": "pending",
+              "preview": {
+                "房源": "武林路开间"
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "批准武林路开间的本地看房",
+        "approval_from_turn": 4,
+        "expect": {
+          "state": {
+            "task_status": "completed",
+            "pending_action": false,
+            "confirmed_appointments": 2,
+            "draft_count": 0,
+            "snapshot_fallbacks": [
+              "西兴里开间"
+            ]
+          },
+          "reply_contains": [
+            "西兴里开间",
+            "武林路开间",
+            "已保存到候选",
+            "已加入本地日程"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "mixed-08",
+    "suite": "mixed_and_recovery",
+    "title": "拒绝保存后继续补录、记忆与按新预算搜索",
+    "scenario": "拒绝平台保存会跳过对应预约，独立写入继续逐项审批。按获批的长期预算重新筛选。",
+    "source": "temporary_search",
+    "local": true,
+    "turns": [
+      {
+        "input": "在安居客找杭州平台房源，这次直接查全城。",
+        "plan": [
+          [
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "platform",
+                "providers": [
+                  "anjuke"
+                ],
+                "skip_district_priority": true
+              }
+            }
+          ],
+          {
+            "reply": null
+          }
+        ],
+        "expect": {
+          "tools": [
+            "search_listings:platform"
+          ],
+          "state": {
+            "listing_count": 6,
+            "max_monthly_rent_cny": 4000
+          }
+        }
+      },
+      {
+        "input": "保存西兴里开间并在 2035-06-05 09:00 到 09:30 约看。补录房源：手录庭院，杭州，月租3500，租期6个月。记住这条记忆：优先采光。以后都按 4500 元找，然后只搜索工作区房源。",
+        "plan": [
+          [
+            {
+              "tool": "save_external_candidate",
+              "arguments": {
+                "listing_ref": "西兴里开间"
+              }
+            },
+            {
+              "tool": "manage_viewing",
+              "arguments": {
+                "operation": "create",
+                "listing_ref": "西兴里开间",
+                "slot": {
+                  "starts_at": "2035-06-05T09:00:00+08:00",
+                  "ends_at": "2035-06-05T09:30:00+08:00"
+                }
+              }
+            },
+            {
+              "tool": "import_listing",
+              "arguments": {
+                "title": "手录庭院",
+                "city": "杭州",
+                "monthly_rent_cny": 3500,
+                "min_lease_months": 6
+              }
+            },
+            {
+              "tool": "record_workspace_memory",
+              "arguments": {
+                "category": "preference",
+                "content": "优先采光"
+              }
+            },
+            {
+              "tool": "update_workspace_preferences",
+              "arguments": {
+                "max_monthly_rent_cny": 4500
+              }
+            },
+            {
+              "tool": "search_listings",
+              "arguments": {
+                "scope": "workspace"
+              }
+            }
+          ]
+        ],
+        "expect": {
+          "tools": [
+            "save_external_candidate"
+          ],
+          "status": "needs_input",
+          "state": {
+            "task_status": "waiting_approval",
+            "pending_action": true
+          },
+          "result": {
+            "pending_action": {
+              "tool": "save_external_candidate",
+              "status": "pending",
+              "preview": {}
+            }
+          },
+          "unchanged": [
+            "listings",
+            "appointments",
+            "max_monthly_rent_cny",
+            "memories"
+          ]
+        }
+      },
+      {
+        "input": "拒绝保存平台房源",
+        "approval_from_turn": 2,
+        "approval_decision": "reject",
+        "expect": {
+          "tools": [
+            "import_listing"
+          ],
+          "status": "needs_input",
+          "state": {
+            "task_status": "waiting_approval",
+            "pending_action": true
+          },
+          "result": {
+            "pending_action": {
+              "tool": "import_listing",
+              "status": "pending",
+              "preview": {
+                "标题": "手录庭院"
+              }
+            }
+          },
+          "unchanged": [
+            "listings",
+            "appointments"
+          ]
+        }
+      },
+      {
+        "input": "批准补录手录庭院",
+        "approval_from_turn": 3,
+        "expect": {
+          "tools": [
+            "record_workspace_memory"
+          ],
+          "status": "needs_input",
+          "state": {
+            "task_status": "waiting_approval",
+            "pending_action": true,
+            "listing_count": 7,
+            "confirmed_appointments": 0,
+            "memories": []
+          },
+          "result": {
+            "pending_action": {
+              "tool": "record_workspace_memory",
+              "status": "pending",
+              "preview": {
+                "类别": "preference",
+                "置顶": false
+              }
+            }
+          },
+          "memory_priority": "采光"
+        }
+      },
+      {
+        "input": "批准记录偏好",
+        "approval_from_turn": 4,
+        "expect": {
+          "tools": [
+            "update_workspace_preferences"
+          ],
+          "status": "needs_input",
+          "state": {
+            "task_status": "waiting_approval",
+            "pending_action": true,
+            "confirmed_appointments": 0,
+            "max_monthly_rent_cny": 4000
+          },
+          "result": {
+            "pending_action": {
+              "tool": "update_workspace_preferences",
+              "status": "pending",
+              "preview": {
+                "月租上限": 4500
+              }
+            }
+          }
+        }
+      },
+      {
+        "input": "批准更新长期月租上限",
+        "approval_from_turn": 5,
+        "expect": {
+          "exact_search_scopes": ["workspace"],
+          "tools": [
+            "search_listings:workspace"
+          ],
+          "state": {
+            "task_status": "completed",
+            "pending_action": false,
+            "confirmed_appointments": 0,
+            "max_monthly_rent_cny": 4500,
+            "snapshot_fallbacks": []
+          },
+          "search_results": {
+            "workspace": {
+              "effective_criteria": {
+                "max_monthly_rent_cny": 4500
+              },
+              "matches": [
+                "武林路开间",
+                "黄龙阁一居",
+                "手录庭院"
+              ],
+              "pending": [
+                "城北公寓"
+              ]
+            }
+          },
+          "reply_contains": [
+            "西兴里开间",
+            "已跳过",
+            "已补录到候选",
+            "已记录决策记忆",
+            "已更新工作区找房条件",
+            "武林路开间",
+            "黄龙阁一居",
+            "手录庭院"
+          ]
+        }
+      }
+    ]
+  }
+]
