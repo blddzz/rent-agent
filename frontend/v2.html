@@ -1,48 +1,13 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="system">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1, viewport-fit=cover"
-    />
-    <meta name="theme-color" content="#ffffff" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&family=Rethink+Sans:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
-    <link
-      rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111111'/%3E%3Cpath d='M8.5 23.5V15.5a7.5 7.5 0 0 1 15 0v8h-4.5v-8a3 3 0 0 0-6 0v8Z' fill='%23ffffff'/%3E%3C/svg%3E"
-    />
-    <title>V2 会话 · 租房 Agent</title>
+    <title>租房 Agent</title>
     <script>
-      ;(function () {
-        try {
-          var key = 'rent-agent-theme'
-          var saved = localStorage.getItem(key)
-          var mode =
-            saved === 'light' || saved === 'dark' || saved === 'system'
-              ? saved
-              : 'system'
-          document.documentElement.dataset.theme = mode
-          var isDark =
-            mode === 'dark' ||
-            (mode === 'system' &&
-              window.matchMedia('(prefers-color-scheme: dark)').matches)
-          var meta = document.querySelector('meta[name="theme-color"]')
-          if (meta) meta.setAttribute('content', isDark ? '#09090b' : '#ffffff')
-        } catch (e) {
-          // Storage may be blocked in restricted contexts.
-        }
-      })()
+      location.replace('/' + location.search + location.hash)
     </script>
   </head>
   <body>
-    <div id="app"></div>
-    <script type="module" src="/src/v2/main.ts"></script>
+    <a href="/">打开租房 Agent</a>
   </body>
 </html>

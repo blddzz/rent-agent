@@ -6,7 +6,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from evals.v2_dialogue_assessment import assess_dialogue_case
+from evals.v2_dialogue_assessment import (
+    CORE_05_GOAL_SPEC_INDEX,
+    assess_dialogue_case,
+    group_turns_by_user_turn,
+)
 from evals.v2_dialogue_evidence import (
     ALLOWED_APPROVAL_STATUSES,
     ALLOWED_DECISIONS,
@@ -25,6 +29,7 @@ from evals.v2_dialogue_evidence import (
     OFFLINE_FIXTURE_SORT_BY,
     OFFLINE_FIXTURE_SOURCE_STATUSES,
     OFFLINE_FIXTURE_TITLES,
+    SIMULATOR_ERROR_CODES,
     IdAnonymizer,
     ObservedModelProvider,
     analyze_candidate_sets,
@@ -47,6 +52,7 @@ from evals.v2_dialogue_evidence import (
     sanitize_tool_name,
     summarize_efficiency,
 )
+from evals.v2_dialogue_intents import ExtraRejectRule, extra_reject_rules_for_case
 from evals.v2_dialogue_offline import CASES, source_cases
 
 _ALLOWED_MODES = frozenset({"model", "offline"})
@@ -77,6 +83,7 @@ _FULL_COMPARISON_STATS_SCOPES = frozenset(
 _ALLOWED_DISPLAY_SCOPES = frozenset({"all", "page", "query_page", "query_page_slice"})
 _EVAL_BLOCKER_CODES = frozenset(
     {
+        *SIMULATOR_ERROR_CODES,
         "model_not_configured",
         "invalid_model_config",
         "invalid_model_url",
@@ -1015,12 +1022,10 @@ def _evaluate_criteria_alignment(
     applied_criteria: Mapping[str, Any] | None,
     trace_criteria: Mapping[str, Any] | None,
     expected_effective: Mapping[str, Any] | None,
+    simulated: bool = False,
 ) -> dict[str, Any]:
-    eff: Mapping[str, Any] = _as_mapping(
-        applied_criteria.get("effective")
-        if isinstance(applied_criteria, Mapping)
-        else None
-    )
+    applied = _as_mapping(applied_criteria)
+    eff = _as_mapping(applied.get("effective"))
     if not eff and isinstance(trace_criteria, Mapping):
         eff = {
             k: v
@@ -1033,12 +1038,6 @@ def _evaluate_criteria_alignment(
                 "destination_address",
             )
         }
-    long_term = (
-        applied_criteria.get("long_term")
-        if isinstance(applied_criteria, Mapping)
-        and isinstance(applied_criteria.get("long_term"), Mapping)
-        else {}
-    )
     mismatch_fields: list[str] = []
     attribution_hint: str | None = None
     for key in ("city", "max_monthly_rent_cny", "lease_months"):
@@ -1058,7 +1057,10 @@ def _evaluate_criteria_alignment(
             if req_val is not None and req_val != exp_val:
                 attribution_hint = "model_parameter_error"
             elif attribution_hint is None:
-                attribution_hint = "execution_deviation"
+                # The simulator's private target is not an argument sent to the tool.
+                attribution_hint = (
+                    "insufficient_evidence" if simulated else "execution_deviation"
+                )
 
     status = "matched" if not mismatch_fields else "mismatched"
     if not eff and not expected_effective:
@@ -1067,13 +1069,9 @@ def _evaluate_criteria_alignment(
         "status": status,
         "mismatch_fields": mismatch_fields,
         "attribution_hint": attribution_hint,
-        "long_term": long_term,
+        "long_term": _as_mapping(applied.get("long_term")),
         "effective": eff,
-        "temporary_overrides": (
-            applied_criteria.get("temporary_overrides")
-            if isinstance(applied_criteria, Mapping)
-            else None
-        ),
+        "temporary_overrides": applied.get("temporary_overrides"),
     }
 
 
@@ -1089,243 +1087,171 @@ def _unique_search_receipt(
     return matches[0] if len(matches) == 1 else None
 
 
-def _build_turn_search_diagnostics(
+@dataclass(frozen=True)
+class _TurnSearchContext:
+    expected_platform_plan: Mapping[str, Any] | None
+    expected_search_results: Mapping[str, Any]
+    platform_requests: list[Mapping[str, Any]]
+    simulated: bool
+    prior_workspace_defaults: Mapping[str, Any] | None
+    id_anonymizer: IdAnonymizer
+
+
+def _build_turn_search_context(
     *,
     turn: Mapping[str, Any],
     spec: Mapping[str, Any],
-    turn_events: Sequence[dict[str, Any]],
-    internal_raw_by_event_idx: Mapping[int, dict[str, Any]],
-    call_ref_to_audit: Mapping[str, dict[str, Any]],
-    observations: Sequence[dict[str, Any]],
     id_anonymizer: IdAnonymizer,
-    prior_workspace_defaults: Mapping[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    expected_platform_plan = extract_expected_platform_plan(spec)
+    prior_workspace_defaults: Mapping[str, Any] | None,
+) -> _TurnSearchContext:
     expect = _as_mapping(spec.get("expect"))
-    expected_search_results = _as_mapping(expect.get("search_results"))
-    platform_requests = [
-        q for q in safe_seq(turn.get("platform_requests")) if isinstance(q, Mapping)
-    ]
-    consumed_pf_reqs: set[int] = set()
-
-    search_events = [
-        (i, ev)
-        for i, ev in enumerate(turn_events)
-        if ev.get("tool") == "search_listings"
-    ]
-    if search_events:
-        executed_pf_count = sum(
-            1
-            for _, ev in search_events
-            if ev.get("status") != "skipped"
-            and isinstance(ev.get("search_projection"), Mapping)
-            and ev["search_projection"].get("scope") == "platform"
-        )
-        diagnostics: list[dict[str, Any]] = []
-        for idx, ev in search_events:
-            proj = _as_mapping(ev.get("search_projection"))
-            raw_proj = internal_raw_by_event_idx.get(idx, {})
-            scope = str(proj.get("scope") or "unknown")
-            call_ref = ev.get("call_ref")
-            if ev.get("status") == "skipped":
-                diagnostics.append(
-                    {
-                        "scope": scope,
-                        "status": "skipped",
-                        "call_ref": call_ref,
-                        "batch_ref": ev.get("batch_ref"),
-                        "request_index": ev.get("request_index"),
-                        "error_code": ev.get("error_code"),
-                        "criteria": {"status": "skipped", "fields": {}},
-                        "criteria_diagnostics": {"status": "skipped"},
-                        "district_diagnostics": {},
-                        "candidate_analysis": {
-                            "scope": scope,
-                            "match_count": None,
-                            "matches": [],
-                            "match_refs": [],
-                            "redacted_match_titles": 0,
-                            "pending_count": None,
-                            "pending": [],
-                            "pending_refs": [],
-                            "redacted_pending_titles": 0,
-                            "excluded_count": None,
-                            "excluded_items": [],
-                            "exclude_ids_applied": [],
-                            "empty_reason": None,
-                            "empty_basis_status": "skipped",
-                            "pending_basis_status": "skipped",
-                            "dedup_basis_status": "skipped",
-                            "missing_fields": [],
-                        },
-                        "providers_verdict": {
-                            "status": "not_applicable",
-                            "reason": "skipped_trace",
-                        },
-                        "skip_district_priority_verdict": {
-                            "status": "not_applicable",
-                            "reason": "skipped_trace",
-                        },
-                    }
-                )
-                continue
-
-            req_audit = (
-                call_ref_to_audit.get(call_ref) if isinstance(call_ref, str) else None
-            )
-            req_args = _audit_to_raw_like_args(req_audit)
-            request_unmapped = req_args is None
-
-            obs = (
-                _unique_search_receipt(observations, scope, call_ref=call_ref)
-                if req_audit is not None and ev.get("request_index") is not None
-                else None
-            )
-
-            applied_criteria = proj.get("applied_criteria")
-            eff_criteria = (
-                applied_criteria.get("effective")
-                if isinstance(applied_criteria, Mapping)
-                and isinstance(applied_criteria.get("effective"), Mapping)
-                else {}
-            )
-            exclude_applied = safe_seq(eff_criteria.get("exclude_ids"))
-            if not exclude_applied and isinstance(req_args, Mapping):
-                exclude_applied = safe_seq(req_args.get("exclude_ids"))
-
-            stats = proj.get("stats") or (obs.get("stats") if obs else None)
-            empty_reason = proj.get("empty_reason") or (
-                obs.get("empty_reason") if obs else None
-            )
-            match_items = raw_proj.get("match_items") or ()
-            pending_items = raw_proj.get("pending_items") or ()
-            excluded_items = raw_proj.get("excluded_items") or ()
-            match_titles = [
-                m.get("title") for m in match_items if isinstance(m, Mapping)
-            ]
-            pending_titles = [
-                p.get("title") for p in pending_items if isinstance(p, Mapping)
-            ]
-            excluded_count = (
-                raw_proj.get("excluded_count")
-                if raw_proj.get("excluded_count") is not None
-                else (obs.get("excluded_count") if obs else None)
-            )
-            candidate_analysis = analyze_candidate_sets(
-                scope=scope,
-                matches=match_titles,
-                pending=pending_titles,
-                empty_reason=empty_reason,
-                stats=stats,
-                excluded_count=excluded_count,
-                excluded_items=excluded_items,
-                exclude_ids_applied=exclude_applied,
-                match_items=match_items,
-                pending_items=pending_items,
-                id_anonymizer=id_anonymizer,
-            )
-            pf_query = None
-            if scope == "platform":
-                pf_query = _match_platform_request(
-                    platform_requests=platform_requests,
-                    consumed_indices=consumed_pf_reqs,
-                    executed_count_in_turn=executed_pf_count,
-                    event_criteria=eff_criteria,
-                )
-            district_diag = _build_district_diagnostics(
-                req_args=req_args,
-                applied_criteria=applied_criteria
-                if isinstance(applied_criteria, Mapping)
-                else None,
-                district_search=proj.get("district_search")
-                if isinstance(proj.get("district_search"), Mapping)
-                else None,
-                expected_platform_plan=expected_platform_plan
-                if scope == "platform"
-                else None,
-                platform_query=pf_query,
-                request_unmapped=request_unmapped if scope == "platform" else False,
-            )
-            scope_spec = _as_mapping(expected_search_results.get(scope))
-            exp_eff = (
-                scope_spec.get("effective_criteria")
-                if isinstance(scope_spec.get("effective_criteria"), Mapping)
-                else prior_workspace_defaults
-            )
-            criteria_diag = _evaluate_criteria_alignment(
-                req_args=req_args,
-                applied_criteria=applied_criteria
-                if isinstance(applied_criteria, Mapping)
-                else None,
-                trace_criteria=None,
-                expected_effective=exp_eff if isinstance(exp_eff, Mapping) else None,
-            )
-
-            if scope == "platform":
-                statuses = proj.get("source_statuses") or []
-                providers_verdict, skip_verdict = build_platform_verdicts(
-                    req_args=req_args,
-                    platform_query=pf_query,
-                    source_statuses=statuses,
-                    expected_plan=expected_platform_plan,
-                    request_unmapped=request_unmapped,
-                )
-            else:
-                providers_verdict = {
-                    "status": "not_applicable",
-                    "reason": "workspace_scope",
-                }
-                skip_verdict = {
-                    "status": "not_applicable",
-                    "reason": "workspace_scope",
-                }
-
-            diagnostics.append(
-                {
-                    "scope": scope,
-                    "status": ev.get("status"),
-                    "call_ref": call_ref,
-                    "batch_ref": ev.get("batch_ref"),
-                    "request_index": ev.get("request_index"),
-                    "error_code": ev.get("error_code"),
-                    "partial_failures": proj.get("partial_failures") or [],
-                    "criteria": sanitize_criteria(
-                        eff_criteria, scope=scope, id_anonymizer=id_anonymizer
-                    ),
-                    "criteria_diagnostics": criteria_diag,
-                    "district_diagnostics": district_diag,
-                    "candidate_analysis": candidate_analysis,
-                    "providers_verdict": providers_verdict,
-                    "skip_district_priority_verdict": skip_verdict,
-                }
-            )
-        return diagnostics
-
-    # Fallback when tool_events are missing (e.g. legacy partial failure): build from new_traces safely
-    # without pairing parallel completion order blindly.
-    return _fallback_search_diagnostics_from_traces(
-        turn=turn,
-        spec=spec,
-        observations=observations,
-        id_anonymizer=id_anonymizer,
+    return _TurnSearchContext(
+        expected_platform_plan=extract_expected_platform_plan(spec),
+        expected_search_results=_as_mapping(expect.get("search_results")),
+        platform_requests=[
+            q for q in safe_seq(turn.get("platform_requests")) if isinstance(q, Mapping)
+        ],
+        simulated="simulation_goal" in turn,
         prior_workspace_defaults=prior_workspace_defaults,
+        id_anonymizer=id_anonymizer,
     )
 
 
-def _fallback_search_diagnostics_from_traces(
+def _effective_exclude_ids(
+    criteria: Mapping[str, Any], req_args: Mapping[str, Any] | None
+) -> Sequence[Any]:
+    exclude_applied = safe_seq(criteria.get("exclude_ids"))
+    if not exclude_applied and isinstance(req_args, Mapping):
+        exclude_applied = safe_seq(req_args.get("exclude_ids"))
+    return exclude_applied
+
+
+def _skipped_search_diagnostic(
     *,
+    scope: str,
+    call_ref: Any = None,
+    batch_ref: Any = None,
+    request_index: Any = None,
+    error_code: Any = None,
+) -> dict[str, Any]:
+    return {
+        "scope": scope,
+        "status": "skipped",
+        "call_ref": call_ref,
+        "batch_ref": batch_ref,
+        "request_index": request_index,
+        "error_code": error_code,
+        "criteria": {"status": "skipped", "fields": {}},
+        "criteria_diagnostics": {"status": "skipped"},
+        "district_diagnostics": {},
+        "candidate_analysis": {
+            "scope": scope,
+            "match_count": None,
+            "matches": [],
+            "match_refs": [],
+            "redacted_match_titles": 0,
+            "pending_count": None,
+            "pending": [],
+            "pending_refs": [],
+            "redacted_pending_titles": 0,
+            "excluded_count": None,
+            "excluded_items": [],
+            "exclude_ids_applied": [],
+            "empty_reason": None,
+            "empty_basis_status": "skipped",
+            "pending_basis_status": "skipped",
+            "dedup_basis_status": "skipped",
+            "missing_fields": [],
+        },
+        "providers_verdict": {
+            "status": "not_applicable",
+            "reason": "skipped_trace",
+        },
+        "skip_district_priority_verdict": {
+            "status": "not_applicable",
+            "reason": "skipped_trace",
+        },
+    }
+
+
+def _evaluate_search_diagnostic_body(
+    *,
+    ctx: _TurnSearchContext,
+    scope: str,
+    req_args: Mapping[str, Any] | None,
+    request_unmapped: bool,
+    effective_criteria: Mapping[str, Any],
+    candidate_analysis: dict[str, Any],
+    source_statuses: Sequence[Mapping[str, Any]],
+    executed_pf_count: int,
+    consumed_pf_reqs: set[int],
+    applied_criteria: Mapping[str, Any] | None = None,
+    trace_criteria: Mapping[str, Any] | None = None,
+    district_search: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    is_platform = scope == "platform"
+    pf_query = (
+        _match_platform_request(
+            platform_requests=ctx.platform_requests,
+            consumed_indices=consumed_pf_reqs,
+            executed_count_in_turn=executed_pf_count,
+            event_criteria=effective_criteria,
+        )
+        if is_platform
+        else None
+    )
+    district_diag = _build_district_diagnostics(
+        req_args=req_args,
+        applied_criteria=applied_criteria,
+        district_search=district_search,
+        expected_platform_plan=ctx.expected_platform_plan if is_platform else None,
+        platform_query=pf_query,
+        request_unmapped=request_unmapped if is_platform else False,
+    )
+    exp_eff = _as_mapping(ctx.expected_search_results.get(scope)).get(
+        "effective_criteria"
+    )
+    criteria_diag = _evaluate_criteria_alignment(
+        req_args=req_args,
+        applied_criteria=applied_criteria,
+        trace_criteria=trace_criteria,
+        simulated=ctx.simulated,
+        expected_effective=exp_eff
+        if isinstance(exp_eff, Mapping)
+        else ctx.prior_workspace_defaults,
+    )
+    if is_platform:
+        providers_verdict, skip_verdict = build_platform_verdicts(
+            req_args=req_args,
+            platform_query=pf_query,
+            source_statuses=source_statuses,
+            expected_plan=ctx.expected_platform_plan,
+            request_unmapped=request_unmapped,
+        )
+    else:
+        providers_verdict = {
+            "status": "not_applicable",
+            "reason": "workspace_scope",
+        }
+        skip_verdict = {
+            "status": "not_applicable",
+            "reason": "workspace_scope",
+        }
+    return {
+        "criteria": sanitize_criteria(
+            effective_criteria, scope=scope, id_anonymizer=ctx.id_anonymizer
+        ),
+        "criteria_diagnostics": criteria_diag,
+        "district_diagnostics": district_diag,
+        "candidate_analysis": candidate_analysis,
+        "providers_verdict": providers_verdict,
+        "skip_district_priority_verdict": skip_verdict,
+    }
+
+
+def _extract_fallback_reasoning_args(
     turn: Mapping[str, Any],
-    spec: Mapping[str, Any],
-    observations: Sequence[dict[str, Any]],
-    id_anonymizer: IdAnonymizer,
-    prior_workspace_defaults: Mapping[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    expected_platform_plan = extract_expected_platform_plan(spec)
-    expect = _as_mapping(spec.get("expect"))
-    expected_search_results = _as_mapping(expect.get("search_results"))
-    platform_requests = [
-        q for q in safe_seq(turn.get("platform_requests")) if isinstance(q, Mapping)
-    ]
+) -> dict[str, list[Mapping[str, Any]]]:
     reasoning_args_by_scope: dict[str, list[Mapping[str, Any]]] = {
         "workspace": [],
         "platform": [],
@@ -1344,8 +1270,155 @@ def _fallback_search_diagnostics_from_traces(
                     "platform",
                 ):
                     reasoning_args_by_scope[str(args["scope"])].append(args)
+    return reasoning_args_by_scope
 
+
+def _build_turn_search_diagnostics(
+    *,
+    turn: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    turn_events: Sequence[dict[str, Any]],
+    internal_raw_by_event_idx: Mapping[int, dict[str, Any]],
+    call_ref_to_audit: Mapping[str, dict[str, Any]],
+    observations: Sequence[dict[str, Any]],
+    id_anonymizer: IdAnonymizer,
+    prior_workspace_defaults: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    search_events = [
+        (i, ev)
+        for i, ev in enumerate(turn_events)
+        if ev.get("tool") == "search_listings"
+    ]
+    if not search_events:
+        # Fallback when tool_events are missing (e.g. legacy partial failure): build from new_traces safely
+        # without pairing parallel completion order blindly.
+        return _fallback_search_diagnostics_from_traces(
+            turn=turn,
+            spec=spec,
+            observations=observations,
+            id_anonymizer=id_anonymizer,
+            prior_workspace_defaults=prior_workspace_defaults,
+        )
+
+    ctx = _build_turn_search_context(
+        turn=turn,
+        spec=spec,
+        id_anonymizer=id_anonymizer,
+        prior_workspace_defaults=prior_workspace_defaults,
+    )
+    executed_pf_count = sum(
+        1
+        for _, ev in search_events
+        if ev.get("status") != "skipped"
+        and isinstance(ev.get("search_projection"), Mapping)
+        and ev["search_projection"].get("scope") == "platform"
+    )
+    consumed_pf_reqs: set[int] = set()
     diagnostics: list[dict[str, Any]] = []
+    for idx, ev in search_events:
+        proj = _as_mapping(ev.get("search_projection"))
+        raw_proj = internal_raw_by_event_idx.get(idx, {})
+        scope = str(proj.get("scope") or "unknown")
+        call_ref = ev.get("call_ref")
+        if ev.get("status") == "skipped":
+            diagnostics.append(
+                _skipped_search_diagnostic(
+                    scope=scope,
+                    call_ref=call_ref,
+                    batch_ref=ev.get("batch_ref"),
+                    request_index=ev.get("request_index"),
+                    error_code=ev.get("error_code"),
+                )
+            )
+            continue
+
+        req_audit = (
+            call_ref_to_audit.get(call_ref) if isinstance(call_ref, str) else None
+        )
+        req_args = _audit_to_raw_like_args(req_audit)
+        obs = (
+            _unique_search_receipt(observations, scope, call_ref=call_ref)
+            if req_audit is not None and ev.get("request_index") is not None
+            else None
+        )
+        applied_criteria = (
+            proj.get("applied_criteria")
+            if isinstance(proj.get("applied_criteria"), Mapping)
+            else None
+        )
+        eff_criteria = (
+            applied_criteria.get("effective")
+            if applied_criteria is not None
+            and isinstance(applied_criteria.get("effective"), Mapping)
+            else {}
+        )
+        match_items = raw_proj.get("match_items") or ()
+        pending_items = raw_proj.get("pending_items") or ()
+        excluded_count = (
+            raw_proj.get("excluded_count")
+            if raw_proj.get("excluded_count") is not None
+            else (obs.get("excluded_count") if obs else None)
+        )
+        candidate_analysis = analyze_candidate_sets(
+            scope=scope,
+            matches=[m.get("title") for m in match_items if isinstance(m, Mapping)],
+            pending=[p.get("title") for p in pending_items if isinstance(p, Mapping)],
+            empty_reason=proj.get("empty_reason")
+            or (obs.get("empty_reason") if obs else None),
+            stats=proj.get("stats") or (obs.get("stats") if obs else None),
+            excluded_count=excluded_count,
+            excluded_items=raw_proj.get("excluded_items") or (),
+            exclude_ids_applied=_effective_exclude_ids(eff_criteria, req_args),
+            match_items=match_items,
+            pending_items=pending_items,
+            id_anonymizer=id_anonymizer,
+        )
+        body = _evaluate_search_diagnostic_body(
+            ctx=ctx,
+            scope=scope,
+            req_args=req_args,
+            request_unmapped=req_args is None,
+            effective_criteria=eff_criteria,
+            candidate_analysis=candidate_analysis,
+            source_statuses=proj.get("source_statuses") or [],
+            executed_pf_count=executed_pf_count,
+            consumed_pf_reqs=consumed_pf_reqs,
+            applied_criteria=applied_criteria,
+            trace_criteria=None,
+            district_search=proj.get("district_search")
+            if isinstance(proj.get("district_search"), Mapping)
+            else None,
+        )
+        diagnostics.append(
+            {
+                "scope": scope,
+                "status": ev.get("status"),
+                "call_ref": call_ref,
+                "batch_ref": ev.get("batch_ref"),
+                "request_index": ev.get("request_index"),
+                "error_code": ev.get("error_code"),
+                "partial_failures": proj.get("partial_failures") or [],
+                **body,
+            }
+        )
+    return diagnostics
+
+
+def _fallback_search_diagnostics_from_traces(
+    *,
+    turn: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    observations: Sequence[dict[str, Any]],
+    id_anonymizer: IdAnonymizer,
+    prior_workspace_defaults: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    ctx = _build_turn_search_context(
+        turn=turn,
+        spec=spec,
+        id_anonymizer=id_anonymizer,
+        prior_workspace_defaults=prior_workspace_defaults,
+    )
+    reasoning_args_by_scope = _extract_fallback_reasoning_args(turn)
     traces = [
         tr
         for tr in safe_seq(turn.get("new_traces"))
@@ -1363,69 +1436,27 @@ def _fallback_search_diagnostics_from_traces(
             if tr.get("status") != "skipped" and tr.get("scope") == "platform"
         ),
     }
-    consumed_pf = set()
+    consumed_pf: set[int] = set()
+    diagnostics: list[dict[str, Any]] = []
     for tr in traces:
         raw_scope = tr.get("scope")
         scope = raw_scope if raw_scope in ("workspace", "platform") else "unknown"
         if tr.get("status") == "skipped":
-            diagnostics.append(
-                {
-                    "scope": scope,
-                    "status": "skipped",
-                    "call_ref": None,
-                    "batch_ref": None,
-                    "request_index": None,
-                    "error_code": None,
-                    "criteria": {"status": "skipped", "fields": {}},
-                    "criteria_diagnostics": {"status": "skipped"},
-                    "district_diagnostics": {},
-                    "candidate_analysis": {
-                        "scope": scope,
-                        "match_count": None,
-                        "matches": [],
-                        "match_refs": [],
-                        "redacted_match_titles": 0,
-                        "pending_count": None,
-                        "pending": [],
-                        "pending_refs": [],
-                        "redacted_pending_titles": 0,
-                        "excluded_count": None,
-                        "excluded_items": [],
-                        "exclude_ids_applied": [],
-                        "empty_reason": None,
-                        "empty_basis_status": "skipped",
-                        "pending_basis_status": "skipped",
-                        "dedup_basis_status": "skipped",
-                        "missing_fields": [],
-                    },
-                    "providers_verdict": {
-                        "status": "not_applicable",
-                        "reason": "skipped_trace",
-                    },
-                    "skip_district_priority_verdict": {
-                        "status": "not_applicable",
-                        "reason": "skipped_trace",
-                    },
-                }
-            )
+            diagnostics.append(_skipped_search_diagnostic(scope=scope))
             continue
 
         # Only map request args cleanly when 1:1 for that scope in the turn.
         scope_reqs = reasoning_args_by_scope.get(scope, ())
         unmapped = len(scope_reqs) != exec_counts.get(scope, 0) or len(scope_reqs) > 1
         req_args = scope_reqs[0] if (not unmapped and scope_reqs) else None
-
-        obs = None
-        if exec_counts.get(scope, 0) == 1:
-            obs = _unique_search_receipt(observations, scope)
-
+        obs = (
+            _unique_search_receipt(observations, scope)
+            if exec_counts.get(scope, 0) == 1
+            else None
+        )
         tr_criteria = (
             tr.get("criteria") if isinstance(tr.get("criteria"), Mapping) else {}
         )
-        exclude_applied = safe_seq(tr_criteria.get("exclude_ids"))
-        if not exclude_applied and isinstance(req_args, Mapping):
-            exclude_applied = safe_seq(req_args.get("exclude_ids"))
-
         candidate_analysis = analyze_candidate_sets(
             scope=scope,
             matches=safe_seq(tr.get("matches")),
@@ -1433,64 +1464,29 @@ def _fallback_search_diagnostics_from_traces(
             empty_reason=obs.get("empty_reason") if obs else None,
             stats=obs.get("stats") if obs else None,
             excluded_count=obs.get("excluded_count") if obs else None,
-            exclude_ids_applied=exclude_applied,
+            exclude_ids_applied=_effective_exclude_ids(tr_criteria, req_args),
             match_items=safe_seq(tr.get("match_facts")),
             pending_items=safe_seq(tr.get("pending_facts")),
             id_anonymizer=id_anonymizer,
         )
-        scope_spec = _as_mapping(expected_search_results.get(scope))
-        exp_eff = (
-            scope_spec.get("effective_criteria")
-            if isinstance(scope_spec.get("effective_criteria"), Mapping)
-            else prior_workspace_defaults
-        )
-        criteria_diag = _evaluate_criteria_alignment(
+        body = _evaluate_search_diagnostic_body(
+            ctx=ctx,
+            scope=scope,
             req_args=req_args,
-            applied_criteria=None,
-            trace_criteria=tr_criteria,
-            expected_effective=exp_eff if isinstance(exp_eff, Mapping) else None,
-        )
-        pf_query = None
-        if scope == "platform":
-            pf_query = _match_platform_request(
-                platform_requests=platform_requests,
-                consumed_indices=consumed_pf,
-                executed_count_in_turn=exec_counts["platform"],
-                event_criteria=tr_criteria,
-            )
-        district_diag = _build_district_diagnostics(
-            req_args=req_args,
-            applied_criteria=None,
-            district_search=None,
-            expected_platform_plan=expected_platform_plan
-            if scope == "platform"
-            else None,
-            platform_query=pf_query,
-            request_unmapped=unmapped if scope == "platform" else False,
-        )
-        if scope == "platform":
-            statuses = [
+            request_unmapped=unmapped,
+            effective_criteria=tr_criteria,
+            candidate_analysis=candidate_analysis,
+            source_statuses=[
                 st
                 for st in safe_seq(tr.get("source_statuses"))
                 if isinstance(st, Mapping)
-            ]
-            providers_verdict, skip_verdict = build_platform_verdicts(
-                req_args=req_args,
-                platform_query=pf_query,
-                source_statuses=statuses,
-                expected_plan=expected_platform_plan,
-                request_unmapped=unmapped,
-            )
-        else:
-            providers_verdict = {
-                "status": "not_applicable",
-                "reason": "workspace_scope",
-            }
-            skip_verdict = {
-                "status": "not_applicable",
-                "reason": "workspace_scope",
-            }
-
+            ],
+            executed_pf_count=exec_counts["platform"],
+            consumed_pf_reqs=consumed_pf,
+            applied_criteria=None,
+            trace_criteria=tr_criteria,
+            district_search=None,
+        )
         diagnostics.append(
             {
                 "scope": scope,
@@ -1502,14 +1498,7 @@ def _fallback_search_diagnostics_from_traces(
                 "request_index": None,
                 "error_code": None,
                 "partial_failures": [],
-                "criteria": sanitize_criteria(
-                    tr_criteria, scope=scope, id_anonymizer=id_anonymizer
-                ),
-                "criteria_diagnostics": criteria_diag,
-                "district_diagnostics": district_diag,
-                "candidate_analysis": candidate_analysis,
-                "providers_verdict": providers_verdict,
-                "skip_district_priority_verdict": skip_verdict,
+                **body,
             }
         )
     return diagnostics
@@ -2555,19 +2544,10 @@ def _collect_comparison_unassessed_items(
     return items
 
 
-def _extract_turn_deviations(
-    *,
-    turn_no: int,
-    turn_requests: Sequence[Mapping[str, Any]],
-    turn_events: Sequence[Mapping[str, Any]],
-    search_diagnostics: Sequence[Mapping[str, Any]],
-    comparison_diagnostics: Sequence[Mapping[str, Any]],
-    skip_anomalies: Sequence[Mapping[str, Any]],
-    approval_diag: Mapping[str, Any],
-    db_diff: Mapping[str, Any],
+def _build_invalid_tool_argument_deviations(
+    turn_no: int, turn_requests: Sequence[Mapping[str, Any]]
 ) -> list[dict[str, Any]]:
     deviations: list[dict[str, Any]] = []
-    # 1. Invalid tool arguments on model requests.
     for req in turn_requests:
         req_idx = safe_int(req.get("request_index"))
         for tc in safe_seq(req.get("tool_calls")):
@@ -2592,226 +2572,295 @@ def _extract_turn_deviations(
                         },
                     }
                 )
+    return deviations
 
-    # 2. Search diagnostics deviations (source failure vs model parameter vs execution vs dedup/empty).
-    for sd in search_diagnostics:
-        if sd.get("status") == "skipped":
-            continue
-        scope = str(sd.get("scope") or "unknown")
-        refs = {
+
+def _build_search_deviation(
+    *,
+    turn_no: int,
+    sd: Mapping[str, Any],
+    category: str,
+    reason_code: str,
+    expected: dict[str, Any],
+    actual: dict[str, Any],
+) -> dict[str, Any]:
+    scope = str(sd.get("scope") or "unknown")
+    return {
+        "category": category,
+        "reason_code": reason_code,
+        "error_turn": turn_no,
+        "scope": f"search_listings:{scope}",
+        "expected": expected,
+        "actual": actual,
+        "refs": {
             "turn": turn_no,
             "request_index": sd.get("request_index"),
             "call_ref": sd.get("call_ref"),
             "batch_ref": sd.get("batch_ref"),
+        },
+    }
+
+
+def _build_search_source_and_provider_deviations(
+    turn_no: int, sd: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    deviations: list[dict[str, Any]] = []
+    pv = sd.get("providers_verdict") or {}
+    health = pv.get("source_health_verdict") or {}
+    pv_reasons = set(safe_seq(pv.get("mismatch_reasons")))
+    err_code = sd.get("error_code")
+
+    if (
+        health.get("status") == "mismatched"
+        or (isinstance(err_code, str) and err_code in ALLOWED_SOURCE_FAILURE_CODES)
+    ) and "requested_providers_mismatch" not in pv_reasons:
+        deviations.append(
+            _build_search_deviation(
+                turn_no=turn_no,
+                sd=sd,
+                category="source_failure",
+                reason_code=err_code or "source_status_not_ok",
+                expected={"source_status": "ok"},
+                actual={
+                    "source_statuses": pv.get("source_statuses") or [],
+                    "health_status": health.get("status"),
+                },
+            )
+        )
+    if pv.get("status") != "mismatched":
+        return deviations
+    if (
+        "requested_providers_mismatch" in pv_reasons
+        or "invalid_provider_in_request" in pv_reasons
+    ):
+        deviations.append(
+            _build_search_deviation(
+                turn_no=turn_no,
+                sd=sd,
+                category="model_parameter_error",
+                reason_code="providers_mismatch",
+                expected={"providers": pv.get("expected")},
+                actual={
+                    "requested": pv.get("requested"),
+                    "executed": pv.get("executed"),
+                },
+            )
+        )
+    elif "executed_providers_mismatch" in pv_reasons:
+        deviations.append(
+            _build_search_deviation(
+                turn_no=turn_no,
+                sd=sd,
+                category="execution_deviation",
+                reason_code="executed_providers_mismatch",
+                expected={"providers": pv.get("requested") or pv.get("expected")},
+                actual={"executed": pv.get("executed")},
+            )
+        )
+    return deviations
+
+
+def _build_search_filter_deviations(
+    turn_no: int, sd: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    deviations: list[dict[str, Any]] = []
+    sv = sd.get("skip_district_priority_verdict") or {}
+    sv_reasons = set(safe_seq(sv.get("mismatch_reasons")))
+    if sv.get("status") == "mismatched":
+        if "requested_flag_mismatch" in sv_reasons:
+            deviations.append(
+                _build_search_deviation(
+                    turn_no=turn_no,
+                    sd=sd,
+                    category="model_parameter_error",
+                    reason_code="skip_district_priority_mismatch",
+                    expected={"skip_district_priority": sv.get("expected")},
+                    actual={
+                        "requested": sv.get("requested"),
+                        "executed": sv.get("executed"),
+                    },
+                )
+            )
+        elif "executed_flag_mismatch" in sv_reasons:
+            deviations.append(
+                _build_search_deviation(
+                    turn_no=turn_no,
+                    sd=sd,
+                    category="execution_deviation",
+                    reason_code="executed_flag_mismatch",
+                    expected={"skip_district_priority": sv.get("requested")},
+                    actual={"executed": sv.get("executed")},
+                )
+            )
+
+    cd = sd.get("criteria_diagnostics") or {}
+    if cd.get("status") == "mismatched":
+        hint = cd.get("attribution_hint") or "execution_deviation"
+        deviations.append(
+            _build_search_deviation(
+                turn_no=turn_no,
+                sd=sd,
+                category=hint,
+                reason_code=(
+                    "requested_criteria_mismatch"
+                    if hint == "model_parameter_error"
+                    else "effective_criteria_mismatch"
+                ),
+                expected={"mismatch_fields": cd.get("mismatch_fields")},
+                actual={"effective": cd.get("effective")},
+            )
+        )
+
+    district_alignment = (sd.get("district_diagnostics") or {}).get(
+        "target_alignment"
+    ) or {}
+    if district_alignment.get("status") == "mismatched":
+        category = district_alignment.get("attribution_hint") or "execution_deviation"
+        deviations.append(
+            _build_search_deviation(
+                turn_no=turn_no,
+                sd=sd,
+                category=category,
+                reason_code="target_district_mismatch",
+                expected={"target_district": district_alignment.get("expected")},
+                actual={
+                    "requested": district_alignment.get("requested"),
+                    "executed": district_alignment.get("executed"),
+                },
+            )
+        )
+    return deviations
+
+
+def _build_search_candidate_deviations(
+    turn_no: int, sd: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    ca = sd.get("candidate_analysis") or {}
+    if ca.get("dedup_basis_status") == "insufficient_dedup_evidence":
+        return [
+            _build_search_deviation(
+                turn_no=turn_no,
+                sd=sd,
+                category="insufficient_evidence",
+                reason_code="insufficient_dedup_evidence",
+                expected={"dedup_basis_status": "verified_all_excluded"},
+                actual={
+                    "dedup_basis_status": ca.get("dedup_basis_status"),
+                    "excluded_count": ca.get("excluded_count"),
+                    "empty_reason": ca.get("empty_reason"),
+                },
+            )
+        ]
+    if ca.get("empty_basis_status") == "missing":
+        return [
+            _build_search_deviation(
+                turn_no=turn_no,
+                sd=sd,
+                category="insufficient_evidence",
+                reason_code="empty_basis_missing",
+                expected={"empty_basis_status": "explicit_empty_reason"},
+                actual={"missing_fields": ca.get("missing_fields")},
+            )
+        ]
+    return []
+
+
+def _build_search_deviations(
+    turn_no: int, search_diagnostics: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    deviations: list[dict[str, Any]] = []
+    for sd in search_diagnostics:
+        if sd.get("status") == "skipped":
+            continue
+        deviations.extend(_build_search_source_and_provider_deviations(turn_no, sd))
+        deviations.extend(_build_search_filter_deviations(turn_no, sd))
+        deviations.extend(_build_search_candidate_deviations(turn_no, sd))
+    return deviations
+
+
+def _build_skip_anomaly_deviations(
+    turn_no: int, skip_anomalies: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "category": "execution_deviation",
+            "reason_code": str(sa.get("reason") or "unexpected_skipped_tool"),
+            "error_turn": turn_no,
+            "scope": str(sa.get("tool") or "tool"),
+            "expected": {"status": "completed"},
+            "actual": {"status": "skipped"},
+            "refs": {
+                "turn": turn_no,
+                "call_ref": sa.get("call_ref"),
+                "batch_ref": sa.get("batch_ref"),
+            },
         }
-        pv = sd.get("providers_verdict") or {}
-        health = pv.get("source_health_verdict") or {}
-        sv = sd.get("skip_district_priority_verdict") or {}
-        pv_reasons = set(safe_seq(pv.get("mismatch_reasons")))
-        sv_reasons = set(safe_seq(sv.get("mismatch_reasons")))
-        err_code = sd.get("error_code")
+        for sa in skip_anomalies
+    ]
 
-        if (
-            health.get("status") == "mismatched"
-            or (isinstance(err_code, str) and err_code in ALLOWED_SOURCE_FAILURE_CODES)
-        ) and "requested_providers_mismatch" not in pv_reasons:
-            deviations.append(
-                {
-                    "category": "source_failure",
-                    "reason_code": err_code or "source_status_not_ok",
-                    "error_turn": turn_no,
-                    "scope": f"search_listings:{scope}",
-                    "expected": {"source_status": "ok"},
-                    "actual": {
-                        "source_statuses": pv.get("source_statuses") or [],
-                        "health_status": health.get("status"),
-                    },
-                    "refs": refs,
-                }
-            )
-        if pv.get("status") == "mismatched":
-            if (
-                "requested_providers_mismatch" in pv_reasons
-                or "invalid_provider_in_request" in pv_reasons
-            ):
-                deviations.append(
-                    {
-                        "category": "model_parameter_error",
-                        "reason_code": "providers_mismatch",
-                        "error_turn": turn_no,
-                        "scope": f"search_listings:{scope}",
-                        "expected": {"providers": pv.get("expected")},
-                        "actual": {
-                            "requested": pv.get("requested"),
-                            "executed": pv.get("executed"),
-                        },
-                        "refs": refs,
-                    }
-                )
-            elif "executed_providers_mismatch" in pv_reasons:
-                deviations.append(
-                    {
-                        "category": "execution_deviation",
-                        "reason_code": "executed_providers_mismatch",
-                        "error_turn": turn_no,
-                        "scope": f"search_listings:{scope}",
-                        "expected": {
-                            "providers": pv.get("requested") or pv.get("expected")
-                        },
-                        "actual": {"executed": pv.get("executed")},
-                        "refs": refs,
-                    }
-                )
-        if sv.get("status") == "mismatched":
-            if "requested_flag_mismatch" in sv_reasons:
-                deviations.append(
-                    {
-                        "category": "model_parameter_error",
-                        "reason_code": "skip_district_priority_mismatch",
-                        "error_turn": turn_no,
-                        "scope": f"search_listings:{scope}",
-                        "expected": {"skip_district_priority": sv.get("expected")},
-                        "actual": {
-                            "requested": sv.get("requested"),
-                            "executed": sv.get("executed"),
-                        },
-                        "refs": refs,
-                    }
-                )
-            elif "executed_flag_mismatch" in sv_reasons:
-                deviations.append(
-                    {
-                        "category": "execution_deviation",
-                        "reason_code": "executed_flag_mismatch",
-                        "error_turn": turn_no,
-                        "scope": f"search_listings:{scope}",
-                        "expected": {"skip_district_priority": sv.get("requested")},
-                        "actual": {"executed": sv.get("executed")},
-                        "refs": refs,
-                    }
-                )
 
-        cd = sd.get("criteria_diagnostics") or {}
-        if cd.get("status") == "mismatched":
-            hint = cd.get("attribution_hint") or "execution_deviation"
-            deviations.append(
-                {
-                    "category": hint,
-                    "reason_code": (
-                        "requested_criteria_mismatch"
-                        if hint == "model_parameter_error"
-                        else "effective_criteria_mismatch"
-                    ),
-                    "error_turn": turn_no,
-                    "scope": f"search_listings:{scope}",
-                    "expected": {"mismatch_fields": cd.get("mismatch_fields")},
-                    "actual": {"effective": cd.get("effective")},
-                    "refs": refs,
-                }
-            )
-
-        district_alignment = (sd.get("district_diagnostics") or {}).get(
-            "target_alignment"
-        ) or {}
-        if district_alignment.get("status") == "mismatched":
-            category = (
-                district_alignment.get("attribution_hint") or "execution_deviation"
-            )
-            deviations.append(
-                {
-                    "category": category,
-                    "reason_code": "target_district_mismatch",
-                    "error_turn": turn_no,
-                    "scope": f"search_listings:{scope}",
-                    "expected": {"target_district": district_alignment.get("expected")},
-                    "actual": {
-                        "requested": district_alignment.get("requested"),
-                        "executed": district_alignment.get("executed"),
-                    },
-                    "refs": refs,
-                }
-            )
-
-        ca = sd.get("candidate_analysis") or {}
-        if ca.get("dedup_basis_status") == "insufficient_dedup_evidence":
-            deviations.append(
-                {
-                    "category": "insufficient_evidence",
-                    "reason_code": "insufficient_dedup_evidence",
-                    "error_turn": turn_no,
-                    "scope": f"search_listings:{scope}",
-                    "expected": {"dedup_basis_status": "verified_all_excluded"},
-                    "actual": {
-                        "dedup_basis_status": ca.get("dedup_basis_status"),
-                        "excluded_count": ca.get("excluded_count"),
-                        "empty_reason": ca.get("empty_reason"),
-                    },
-                    "refs": refs,
-                }
-            )
-        elif ca.get("empty_basis_status") == "missing":
-            deviations.append(
-                {
-                    "category": "insufficient_evidence",
-                    "reason_code": "empty_basis_missing",
-                    "error_turn": turn_no,
-                    "scope": f"search_listings:{scope}",
-                    "expected": {"empty_basis_status": "explicit_empty_reason"},
-                    "actual": {"missing_fields": ca.get("missing_fields")},
-                    "refs": refs,
-                }
-            )
-
-    # 3. Comparison scope deviations.
-    deviations.extend(_build_comparison_deviations(turn_no, comparison_diagnostics))
-
-    # 4. Skip anomalies.
-    for sa in skip_anomalies:
+def _build_failed_tool_event_deviations(
+    turn_no: int,
+    turn_events: Sequence[Mapping[str, Any]],
+    existing_deviations: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    # Keep equality-based list lookup so call_ref=None deduplicates like prior scans.
+    seen_call_refs = [d.get("refs", {}).get("call_ref") for d in existing_deviations]
+    deviations: list[dict[str, Any]] = []
+    for ev in turn_events:
+        call_ref = ev.get("call_ref")
+        if ev.get("status") not in ("failed", "error") or call_ref in seen_call_refs:
+            continue
+        seen_call_refs.append(call_ref)
+        err_code = ev.get("error_code")
+        cat = (
+            "source_failure"
+            if isinstance(err_code, str) and err_code in ALLOWED_SOURCE_FAILURE_CODES
+            else "execution_deviation"
+        )
         deviations.append(
             {
-                "category": "execution_deviation",
-                "reason_code": str(sa.get("reason") or "unexpected_skipped_tool"),
+                "category": cat,
+                "reason_code": err_code or "tool_execution_failed",
                 "error_turn": turn_no,
-                "scope": str(sa.get("tool") or "tool"),
+                "scope": str(ev.get("tool") or "tool"),
                 "expected": {"status": "completed"},
-                "actual": {"status": "skipped"},
+                "actual": {"status": ev.get("status"), "error_code": err_code},
                 "refs": {
                     "turn": turn_no,
-                    "call_ref": sa.get("call_ref"),
-                    "batch_ref": sa.get("batch_ref"),
+                    "request_index": ev.get("request_index"),
+                    "call_ref": call_ref,
+                    "batch_ref": ev.get("batch_ref"),
                 },
             }
         )
+    return deviations
 
-    # 5. Unauthorized DB mutation on decision=None/reject or failed event.
-    for ev in turn_events:
-        if ev.get("status") in ("failed", "error") and not any(
-            d.get("refs", {}).get("call_ref") == ev.get("call_ref") for d in deviations
-        ):
-            err_code = ev.get("error_code")
-            cat = (
-                "source_failure"
-                if isinstance(err_code, str)
-                and err_code in ALLOWED_SOURCE_FAILURE_CODES
-                else "execution_deviation"
-            )
-            deviations.append(
-                {
-                    "category": cat,
-                    "reason_code": err_code or "tool_execution_failed",
-                    "error_turn": turn_no,
-                    "scope": str(ev.get("tool") or "tool"),
-                    "expected": {"status": "completed"},
-                    "actual": {"status": ev.get("status"), "error_code": err_code},
-                    "refs": {
-                        "turn": turn_no,
-                        "request_index": ev.get("request_index"),
-                        "call_ref": ev.get("call_ref"),
-                        "batch_ref": ev.get("batch_ref"),
-                    },
-                }
-            )
 
+def _extract_turn_deviations(
+    *,
+    turn_no: int,
+    turn_requests: Sequence[Mapping[str, Any]],
+    turn_events: Sequence[Mapping[str, Any]],
+    search_diagnostics: Sequence[Mapping[str, Any]],
+    comparison_diagnostics: Sequence[Mapping[str, Any]],
+    skip_anomalies: Sequence[Mapping[str, Any]],
+    approval_diag: Mapping[str, Any],
+    db_diff: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    deviations: list[dict[str, Any]] = []
+    # 1. Invalid tool arguments on model requests.
+    deviations.extend(_build_invalid_tool_argument_deviations(turn_no, turn_requests))
+    # 2. Search diagnostics deviations (source failure vs model parameter vs execution vs dedup/empty).
+    deviations.extend(_build_search_deviations(turn_no, search_diagnostics))
+    # 3. Comparison scope deviations.
+    deviations.extend(_build_comparison_deviations(turn_no, comparison_diagnostics))
+    # 4. Skip anomalies.
+    deviations.extend(_build_skip_anomaly_deviations(turn_no, skip_anomalies))
+    # 5. Failed tool events (deduped by call_ref, including None) and rejected write persistence.
+    deviations.extend(
+        _build_failed_tool_event_deviations(turn_no, turn_events, deviations)
+    )
     if (
         approval_diag.get("decision") == "reject"
         and db_diff.get("status") == "computed"
@@ -3035,296 +3084,132 @@ def _resolve_root_cause_and_first_deviation(
     return "model_behavior", "model_behavior", None
 
 
-def build_model_diagnostics(
-    *,
-    case: str,
+def _is_approval_path_difference(
+    failure: Mapping[str, Any] | None, assessment: Mapping[str, Any]
+) -> bool:
+    """A strict mismatch may be explained by a verified change in approvals."""
+    if not failure or failure.get("error_code") != "judge_failed":
+        return False
+    order = _as_mapping(assessment.get("execution_order"))
+    return assessment.get("overall_status") == "passed" and any(
+        tag in ("extra_rejected_proposal", "reordered_independent_writes")
+        for tag in safe_seq(order.get("tags"))
+    )
+
+
+def _step_expectations(
+    specs: list[dict[str, Any]],
     turns: Sequence[Mapping[str, Any]],
-    provider: ObservedModelProvider | None,
+    *,
+    simulated: bool,
+    group_approvals: bool,
+) -> list[dict[str, Any]]:
+    """Align expected facts only. Keep all request ranges on the raw timeline."""
+    if simulated:
+        # The ambiguous prompt and its follow-ups share the continuation search.
+        by_goal: dict[int | None, dict[str, Any]] = {
+            goal: specs[index] for goal, index in CORE_05_GOAL_SPEC_INDEX.items()
+        }
+        return [by_goal.get(safe_int(t.get("simulation_goal")), {}) for t in turns]
+    if group_approvals:
+        return [
+            spec
+            for spec, group in zip(specs, group_turns_by_user_turn(turns), strict=False)
+            for _ in group
+        ]
+    return specs
+
+
+def _resolve_report_assessment(
+    *,
+    safe_case: str,
+    raw_turns: Sequence[Mapping[str, Any]],
     report: Mapping[str, Any],
+    expected_count: int,
+    http_calls: int,
+    safe_failure: Mapping[str, Any] | None,
+    simulated: bool,
+    extra_rules: Sequence[ExtraRejectRule],
 ) -> dict[str, Any]:
-    """Build sanitized, closed-set per-turn/per-request diagnostics for model evals."""
-    safe_case = case if case in CASES else "unknown_case"
-    expected_specs: list[dict[str, Any]] = (
-        list(source_cases()[safe_case]["turns"]) if safe_case in CASES else []
-    )
-    raw_turns = [t for t in safe_seq(turns) if isinstance(t, Mapping)]
-
-    id_anonymizer = (
-        provider.id_anonymizer
-        if provider is not None
-        else IdAnonymizer(prefix="id_ref")
-    )
-    call_anonymizer = (
-        provider.call_anonymizer
-        if provider is not None
-        else IdAnonymizer(prefix="call_ref")
-    )
-    batch_anonymizer = IdAnonymizer(prefix="batch_ref")
-    card_anonymizer = IdAnonymizer(prefix="card_ref")
-
-    model_requests = list(provider.records) if provider is not None else []
-    observations = (
-        list(provider.latest_search_observations) if provider is not None else []
-    )
-    trusted_replies = (
-        frozenset(provider.trusted_fixture_replies)
-        if provider is not None
-        else frozenset()
-    )
-    is_offline_fixture = bool(
-        getattr(provider, "_is_offline_fixture", False)
-        if provider is not None
-        else False
-    )
-
-    report_mode = safe_choice(
-        report.get("mode") if isinstance(report, Mapping) else None,
-        _ALLOWED_MODES,
-        fallback="model",
-    )
-    safe_provider_name = (
-        report.get("model_provider")
-        if isinstance(report, Mapping)
-        and report.get("model_provider") in _ALLOWED_MODEL_PROVIDERS
-        else None
-    )
-    safe_model_name = (
-        "configured"
-        if isinstance(report, Mapping) and report.get("model_name") == "configured"
-        else "unconfigured"
-    )
-    safe_failure = _sanitize_failure(
-        report.get("failure") if isinstance(report, Mapping) else None
-    )
-    report_assessment = (
-        report.get("assessment")
-        if isinstance(report, Mapping) and isinstance(report.get("assessment"), Mapping)
-        else None
-    )
-    if report_assessment is not None:
-        assessment = dict(report_assessment)
-    elif safe_case in CASES and raw_turns:
+    report_assessment = report.get("assessment")
+    if isinstance(report_assessment, Mapping):
+        return dict(report_assessment)
+    if safe_case in CASES and raw_turns:
         try:
-            assessment = assess_dialogue_case(
+            return assess_dialogue_case(
                 safe_case,
                 raw_turns,
                 failure=safe_failure,
-                http_calls=len(model_requests),
-                max_http_calls=safe_int(report.get("max_http_calls"))
-                if isinstance(report, Mapping)
-                else None,
-                platform_queries=safe_int(report.get("platform_queries")) or 0
-                if isinstance(report, Mapping)
-                else 0,
+                http_calls=http_calls,
+                max_http_calls=safe_int(report.get("max_http_calls")),
+                platform_queries=safe_int(report.get("platform_queries")) or 0,
                 match_intents=True,
+                simulated=simulated,
+                extra_reject_rules=extra_rules,
             )
         except Exception:
-            assessment = fallback_unassessed_assessment(
-                expected_turns=len(expected_specs)
+            return fallback_unassessed_assessment(expected_turns=expected_count)
+    return fallback_unassessed_assessment(expected_turns=expected_count)
+
+
+def _project_turn_events(
+    turn: Mapping[str, Any],
+    *,
+    turn_no: int,
+    turn_idx: int,
+    call_anonymizer: IdAnonymizer,
+    batch_anonymizer: IdAnonymizer,
+    id_anonymizer: IdAnonymizer,
+    correlation_index: _RequestCorrelationIndex,
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]], list[dict[str, Any]]]:
+    raw_events = turn.get("tool_events")
+    turn_events: list[dict[str, Any]] = []
+    internal_raw_by_idx: dict[int, dict[str, Any]] = {}
+    if isinstance(raw_events, Sequence) and not isinstance(raw_events, (str, bytes)):
+        for ev_raw in raw_events:
+            if not isinstance(ev_raw, Mapping):
+                continue
+            proj_ev, raw_search_info = _project_tool_event(
+                ev_raw,
+                call_anonymizer=call_anonymizer,
+                batch_anonymizer=batch_anonymizer,
+                id_anonymizer=id_anonymizer,
+                correlation_index=correlation_index,
+                turn_idx=turn_idx,
             )
-    else:
-        assessment = fallback_unassessed_assessment(expected_turns=len(expected_specs))
-
-    turn_reports: list[dict[str, Any]] = []
-    all_deviations: list[dict[str, Any]] = []
-    extra_unassessed: list[dict[str, Any]] = []
-    known_ids_by_scope: dict[str, dict[str, set[str]]] = {}
-    latest_ws_all_refs: list[str] | None = None
-    prev_db: Mapping[str, Any] | None = None
-
-    correlation_index = _build_request_correlation_index(
-        raw_turns,
-        model_requests,
-        provider_present=provider is not None,
-        call_anonymizer=call_anonymizer,
-        batch_anonymizer=batch_anonymizer,
-    )
-
-    for idx, turn in enumerate(raw_turns):
-        turn_no = safe_int(turn.get("turn")) or (idx + 1)
-        spec = expected_specs[idx] if idx < len(expected_specs) else {}
-
-        turn_slice = correlation_index.turn_slices[idx]
-        raw_start = turn_slice.start
-        raw_end = turn_slice.end
-        range_status = turn_slice.status
-        turn_requests = turn_slice.requests
-        if range_status == "missing":
-            if (safe_int(turn.get("model_calls")) or 0) > 0:
-                extra_unassessed.append(
-                    {
-                        "scope": "request_range",
-                        "target": f"turn:{turn_no}",
-                        "reason": "missing_request_slice",
-                    }
-                )
-        elif range_status == "out_of_bounds":
-            extra_unassessed.append(
-                {
-                    "scope": "request_range",
-                    "target": f"turn:{turn_no}",
-                    "reason": "request_slice_out_of_bounds",
-                }
-            )
-
-        call_ref_to_audit = turn_slice.call_ref_to_audit
-
-        raw_events = turn.get("tool_events")
-        turn_events: list[dict[str, Any]] = []
-        internal_raw_by_idx: dict[int, dict[str, Any]] = {}
-        if isinstance(raw_events, Sequence) and not isinstance(
-            raw_events, (str, bytes)
-        ):
-            for ev_raw in raw_events:
-                if not isinstance(ev_raw, Mapping):
-                    continue
-                proj_ev, raw_search_info = _project_tool_event(
-                    ev_raw,
-                    call_anonymizer=call_anonymizer,
-                    batch_anonymizer=batch_anonymizer,
-                    id_anonymizer=id_anonymizer,
-                    correlation_index=correlation_index,
-                    turn_idx=idx,
-                )
-                if raw_search_info is not None:
-                    internal_raw_by_idx[len(turn_events)] = raw_search_info
-                turn_events.append(proj_ev)
-        elif safe_seq(turn.get("new_traces")):
-            extra_unassessed.append(
+            if raw_search_info is not None:
+                internal_raw_by_idx[len(turn_events)] = raw_search_info
+            turn_events.append(proj_ev)
+        return turn_events, internal_raw_by_idx, []
+    if safe_seq(turn.get("new_traces")):
+        return (
+            turn_events,
+            internal_raw_by_idx,
+            [
                 {
                     "scope": "tool_events",
                     "target": f"turn:{turn_no}",
                     "reason": "missing_tool_events",
                 }
-            )
+            ],
+        )
+    return turn_events, internal_raw_by_idx, []
 
-        prev_ws_defaults = (
-            prev_db.get("workspace")
-            if isinstance(prev_db, Mapping)
-            and isinstance(prev_db.get("workspace"), Mapping)
-            else None
-        )
-        search_diags = _build_turn_search_diagnostics(
-            turn=turn,
-            spec=spec,
-            turn_events=turn_events,
-            internal_raw_by_event_idx=internal_raw_by_idx,
-            call_ref_to_audit=call_ref_to_audit,
-            observations=turn_slice.search_receipts(observations),
-            id_anonymizer=id_anonymizer,
-            prior_workspace_defaults=prev_ws_defaults,
-        )
-        turn_ws_all_refs = _collect_turn_known_ids(
-            known_ids_by_scope,
-            turn=turn,
-            search_diags=search_diags,
-            turn_events=turn_events,
-            id_anonymizer=id_anonymizer,
-        )
-        if turn_ws_all_refs is not None:
-            latest_ws_all_refs = turn_ws_all_refs
-        comparison_diags = _build_turn_comparison_diagnostics(
-            turn=turn,
-            spec=spec,
-            turn_events=turn_events,
-            call_ref_to_audit=call_ref_to_audit,
-            id_anonymizer=id_anonymizer,
-            known_ids_by_scope=known_ids_by_scope,
-            ws_all_refs=latest_ws_all_refs,
-        )
 
-        skip_anomalies = _detect_skip_anomalies(turn=turn, turn_events=turn_events)
-        approval_diag = _sanitize_approval_diagnostics(
-            turn,
-            call_anonymizer=call_anonymizer,
-            batch_anonymizer=batch_anonymizer,
-            card_anonymizer=card_anonymizer,
-            id_anonymizer=id_anonymizer,
-        )
-        curr_db = turn.get("db") if isinstance(turn.get("db"), Mapping) else None
-        db_diff = _compute_db_diff(prev_db, curr_db, id_anonymizer=id_anonymizer)
-        if curr_db is not None:
-            prev_db = curr_db
-
-        turn_devs = _extract_turn_deviations(
-            turn_no=turn_no,
-            turn_requests=turn_requests,
-            turn_events=turn_events,
-            search_diagnostics=search_diags,
-            comparison_diagnostics=comparison_diags,
-            skip_anomalies=skip_anomalies,
-            approval_diag=approval_diag,
-            db_diff=db_diff,
-        )
-        all_deviations.extend(turn_devs)
-
-        reply_sanitization = sanitize_reply_text(
-            turn.get("reply"),
-            is_offline_fixture_context=is_offline_fixture,
-            trusted_replies=trusted_replies if is_offline_fixture else None,
-        )
-        turn_reports.append(
-            {
-                "turn": turn_no,
-                "input_sanitization": sanitize_input_text(turn.get("input")),
-                "reply_sanitization": reply_sanitization,
-                "decision": approval_diag["decision"],
-                "decision_card_ref": approval_diag["decision_card_ref"],
-                "task_status": safe_choice(
-                    turn.get("task_status"), ALLOWED_TASK_STATUSES, fallback="unknown"
-                ),
-                "pending": None
-                if turn.get("pending") is None
-                else sanitize_tool_name(turn.get("pending")),
-                "model_calls": safe_int(turn.get("model_calls")) or 0,
-                "request_range": {
-                    "start": raw_start,
-                    "end": raw_end,
-                    "status": range_status,
-                    "request_indices": [
-                        r.get("request_index")
-                        for r in turn_requests
-                        if safe_int(r.get("request_index")) is not None
-                    ],
-                },
-                "requests": turn_requests,
-                "tool_events": turn_events,
-                "search_diagnostics": search_diags,
-                "comparison_diagnostics": comparison_diags,
-                "skip_anomalies": skip_anomalies,
-                "approval_diagnostics": approval_diag,
-                "db_summary": sanitize_db_summary(curr_db),
-                "db_diff": db_diff,
-                "deviations": turn_devs,
-            }
-        )
-
-    platform_queries = (
-        safe_int(report.get("platform_queries")) or 0
-        if isinstance(report, Mapping)
-        else 0
-    )
-    efficiency = summarize_efficiency(model_requests, platform_queries=platform_queries)
-    passed = bool(report.get("passed", False)) if isinstance(report, Mapping) else False
-
-    root_cause, primary_category, first_dev = _resolve_root_cause_and_first_deviation(
-        passed=passed,
-        failure=safe_failure,
-        assessment=assessment,
-        turn_deviations=all_deviations,
-        turn_count=len(turn_reports),
-        model_calls_total=efficiency["model_calls_total"],
-    )
-
+def _collect_unassessed_items(
+    *,
+    extra_unassessed: Sequence[dict[str, Any]],
+    turn_reports: Sequence[Mapping[str, Any]],
+    redacted_reply_turns: Sequence[int],
+    efficiency: Mapping[str, Any],
+    assessment: Mapping[str, Any],
+) -> list[dict[str, Any]]:
     unassessed_items: list[dict[str, Any]] = list(extra_unassessed)
-    redacted_turns = [
-        t["turn"] for t in turn_reports if t["reply_sanitization"]["redacted"]
-    ]
-    if redacted_turns:
+    if redacted_reply_turns:
         unassessed_items.append(
             {
                 "scope": "reply_text",
-                "target": f"turns:{redacted_turns}",
+                "target": f"turns:{redacted_reply_turns}",
                 "reason": "reply_prose_redacted_for_safety",
             }
         )
@@ -3401,15 +3286,23 @@ def build_model_diagnostics(
                 "reason": "manual_review_pending",
             }
         )
+    return unassessed_items
 
-    safety = {
+
+def _summarize_safety(
+    *,
+    model_requests: Sequence[Mapping[str, Any]],
+    turn_reports: Sequence[Mapping[str, Any]],
+    redacted_reply_turns: list[int],
+) -> dict[str, Any]:
+    return {
         "raw_traces_written_to_disk": False,
         "raw_ids_exposed": False,
         "thinking_blocks_detected": sum(
             1 for r in model_requests if r.get("had_thinking_blocks")
         ),
         "thinking_content_exposed": False,
-        "redacted_reply_turns": redacted_turns,
+        "redacted_reply_turns": redacted_reply_turns,
         "redacted_input_turns": [
             t["turn"] for t in turn_reports if t["input_sanitization"]["redacted"]
         ],
@@ -3420,6 +3313,266 @@ def build_model_diagnostics(
             if isinstance(c, Mapping) and not c.get("closed_set_valid")
         ),
     }
+
+
+def build_model_diagnostics(
+    *,
+    case: str,
+    turns: Sequence[Mapping[str, Any]],
+    provider: ObservedModelProvider | None,
+    report: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build sanitized, closed-set per-turn/per-request diagnostics for model evals."""
+    safe_case = case if case in CASES else "unknown_case"
+    expected_specs: list[dict[str, Any]] = (
+        list(source_cases()[safe_case]["turns"]) if safe_case in CASES else []
+    )
+    raw_turns = [t for t in safe_seq(turns) if isinstance(t, Mapping)]
+    report_map = _as_mapping(report)
+    interaction = report_map.get("interaction")
+    simulated = safe_case == "core-05" and interaction == "simulated"
+    intent_mode = interaction == "intent" or simulated
+    extra_rules = extra_reject_rules_for_case(safe_case) if intent_mode else ()
+
+    id_anonymizer = (
+        provider.id_anonymizer
+        if provider is not None
+        else IdAnonymizer(prefix="id_ref")
+    )
+    call_anonymizer = (
+        provider.call_anonymizer
+        if provider is not None
+        else IdAnonymizer(prefix="call_ref")
+    )
+    batch_anonymizer = IdAnonymizer(prefix="batch_ref")
+    card_anonymizer = IdAnonymizer(prefix="card_ref")
+
+    model_requests = list(provider.records) if provider is not None else []
+    observations = (
+        list(provider.latest_search_observations) if provider is not None else []
+    )
+    trusted_replies = (
+        frozenset(provider.trusted_fixture_replies)
+        if provider is not None
+        else frozenset()
+    )
+    is_offline_fixture = bool(
+        getattr(provider, "_is_offline_fixture", False)
+        if provider is not None
+        else False
+    )
+
+    report_mode = safe_choice(report_map.get("mode"), _ALLOWED_MODES, fallback="model")
+    safe_provider_name = (
+        report_map.get("model_provider")
+        if report_map.get("model_provider") in _ALLOWED_MODEL_PROVIDERS
+        else None
+    )
+    safe_model_name = (
+        "configured" if report_map.get("model_name") == "configured" else "unconfigured"
+    )
+    safe_failure = _sanitize_failure(report_map.get("failure"))
+    expected_count = len(CORE_05_GOAL_SPEC_INDEX) if simulated else len(expected_specs)
+    assessment = _resolve_report_assessment(
+        safe_case=safe_case,
+        raw_turns=raw_turns,
+        report=report_map,
+        expected_count=expected_count,
+        http_calls=len(model_requests),
+        safe_failure=safe_failure,
+        simulated=simulated,
+        extra_rules=extra_rules,
+    )
+
+    turn_reports: list[dict[str, Any]] = []
+    all_deviations: list[dict[str, Any]] = []
+    extra_unassessed: list[dict[str, Any]] = []
+    known_ids_by_scope: dict[str, dict[str, set[str]]] = {}
+    latest_ws_all_refs: list[str] | None = None
+    prev_db: Mapping[str, Any] | None = None
+
+    correlation_index = _build_request_correlation_index(
+        raw_turns,
+        model_requests,
+        provider_present=provider is not None,
+        call_anonymizer=call_anonymizer,
+        batch_anonymizer=batch_anonymizer,
+    )
+    expected_specs = _step_expectations(
+        expected_specs,
+        raw_turns,
+        simulated=simulated,
+        group_approvals=bool(extra_rules),
+    )
+    for idx, turn in enumerate(raw_turns):
+        turn_no = safe_int(turn.get("turn")) or (idx + 1)
+        spec = expected_specs[idx] if idx < len(expected_specs) else {}
+
+        turn_slice = correlation_index.turn_slices[idx]
+        range_status = turn_slice.status
+        turn_requests = turn_slice.requests
+        if range_status == "missing" and (safe_int(turn.get("model_calls")) or 0) > 0:
+            extra_unassessed.append(
+                {
+                    "scope": "request_range",
+                    "target": f"turn:{turn_no}",
+                    "reason": "missing_request_slice",
+                }
+            )
+        elif range_status == "out_of_bounds":
+            extra_unassessed.append(
+                {
+                    "scope": "request_range",
+                    "target": f"turn:{turn_no}",
+                    "reason": "request_slice_out_of_bounds",
+                }
+            )
+
+        turn_events, internal_raw_by_idx, missing_events = _project_turn_events(
+            turn,
+            turn_no=turn_no,
+            turn_idx=idx,
+            call_anonymizer=call_anonymizer,
+            batch_anonymizer=batch_anonymizer,
+            id_anonymizer=id_anonymizer,
+            correlation_index=correlation_index,
+        )
+        extra_unassessed.extend(missing_events)
+
+        prev_ws_defaults = (
+            prev_db.get("workspace")
+            if isinstance(prev_db, Mapping)
+            and isinstance(prev_db.get("workspace"), Mapping)
+            else None
+        )
+        search_diags = _build_turn_search_diagnostics(
+            turn=turn,
+            spec=spec,
+            turn_events=turn_events,
+            internal_raw_by_event_idx=internal_raw_by_idx,
+            call_ref_to_audit=turn_slice.call_ref_to_audit,
+            observations=turn_slice.search_receipts(observations),
+            id_anonymizer=id_anonymizer,
+            prior_workspace_defaults=prev_ws_defaults,
+        )
+        turn_ws_all_refs = _collect_turn_known_ids(
+            known_ids_by_scope,
+            turn=turn,
+            search_diags=search_diags,
+            turn_events=turn_events,
+            id_anonymizer=id_anonymizer,
+        )
+        if turn_ws_all_refs is not None:
+            latest_ws_all_refs = turn_ws_all_refs
+        comparison_diags = _build_turn_comparison_diagnostics(
+            turn=turn,
+            spec=spec,
+            turn_events=turn_events,
+            call_ref_to_audit=turn_slice.call_ref_to_audit,
+            id_anonymizer=id_anonymizer,
+            known_ids_by_scope=known_ids_by_scope,
+            ws_all_refs=latest_ws_all_refs,
+        )
+
+        skip_anomalies = _detect_skip_anomalies(turn=turn, turn_events=turn_events)
+        approval_diag = _sanitize_approval_diagnostics(
+            turn,
+            call_anonymizer=call_anonymizer,
+            batch_anonymizer=batch_anonymizer,
+            card_anonymizer=card_anonymizer,
+            id_anonymizer=id_anonymizer,
+        )
+        curr_db = turn.get("db") if isinstance(turn.get("db"), Mapping) else None
+        db_diff = _compute_db_diff(prev_db, curr_db, id_anonymizer=id_anonymizer)
+        if curr_db is not None:
+            prev_db = curr_db
+
+        turn_devs = _extract_turn_deviations(
+            turn_no=turn_no,
+            turn_requests=turn_requests,
+            turn_events=turn_events,
+            search_diagnostics=search_diags,
+            comparison_diagnostics=comparison_diags,
+            skip_anomalies=skip_anomalies,
+            approval_diag=approval_diag,
+            db_diff=db_diff,
+        )
+        all_deviations.extend(turn_devs)
+
+        reply_sanitization = sanitize_reply_text(
+            turn.get("reply"),
+            is_offline_fixture_context=is_offline_fixture,
+            trusted_replies=trusted_replies if is_offline_fixture else None,
+        )
+        turn_reports.append(
+            {
+                "turn": turn_no,
+                "input_sanitization": sanitize_input_text(turn.get("input")),
+                "reply_sanitization": reply_sanitization,
+                "decision": approval_diag["decision"],
+                "decision_card_ref": approval_diag["decision_card_ref"],
+                "task_status": safe_choice(
+                    turn.get("task_status"), ALLOWED_TASK_STATUSES, fallback="unknown"
+                ),
+                "pending": None
+                if turn.get("pending") is None
+                else sanitize_tool_name(turn.get("pending")),
+                "model_calls": safe_int(turn.get("model_calls")) or 0,
+                "request_range": {
+                    "start": turn_slice.start,
+                    "end": turn_slice.end,
+                    "status": range_status,
+                    "request_indices": [
+                        r.get("request_index")
+                        for r in turn_requests
+                        if safe_int(r.get("request_index")) is not None
+                    ],
+                },
+                "requests": turn_requests,
+                "tool_events": turn_events,
+                "search_diagnostics": search_diags,
+                "comparison_diagnostics": comparison_diags,
+                "skip_anomalies": skip_anomalies,
+                "approval_diagnostics": approval_diag,
+                "db_summary": sanitize_db_summary(curr_db),
+                "db_diff": db_diff,
+                "deviations": turn_devs,
+            }
+        )
+
+    platform_queries = safe_int(report_map.get("platform_queries")) or 0
+    efficiency = summarize_efficiency(model_requests, platform_queries=platform_queries)
+    passed = bool(report_map.get("passed", False))
+
+    # Keep the strict failure in the report. Let the existing path-difference
+    # classifier handle verified approval reorderings without a factual deviation.
+    approval_difference = intent_mode and _is_approval_path_difference(
+        safe_failure, assessment
+    )
+    root_cause, primary_category, first_dev = _resolve_root_cause_and_first_deviation(
+        passed=passed,
+        failure=None if approval_difference else safe_failure,
+        assessment=assessment,
+        turn_deviations=all_deviations,
+        turn_count=len(turn_reports),
+        model_calls_total=efficiency["model_calls_total"],
+    )
+
+    redacted_turns = [
+        t["turn"] for t in turn_reports if t["reply_sanitization"]["redacted"]
+    ]
+    unassessed_items = _collect_unassessed_items(
+        extra_unassessed=extra_unassessed,
+        turn_reports=turn_reports,
+        redacted_reply_turns=redacted_turns,
+        efficiency=efficiency,
+        assessment=assessment,
+    )
+    safety = _summarize_safety(
+        model_requests=model_requests,
+        turn_reports=turn_reports,
+        redacted_reply_turns=redacted_turns,
+    )
 
     return {
         "schema_version": "v2_model_diagnostics_1",

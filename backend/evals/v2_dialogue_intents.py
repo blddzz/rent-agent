@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -66,23 +66,55 @@ class BlockedDependentIntent:
 
 
 @dataclass(frozen=True)
+class ExtraRejectRule:
+    rule_id: str
+    user_turn_index: int
+    tool: str
+    planned_args: dict[str, Any]
+    expected_before: dict[str, Any]
+    input_text: str
+    max_uses: int = 1
+
+
+@dataclass(frozen=True)
 class CaseIntentPlan:
     intents: tuple[AuthorizedWriteIntent, ...]
     blocked_writes: tuple[BlockedDependentIntent, ...]
     user_turn_indices: tuple[int, ...]
+    extra_reject_rules: tuple[ExtraRejectRule, ...] = ()
 
 
 @dataclass(frozen=True)
 class IntentMatchResult:
     intent: AuthorizedWriteIntent
     decision: Literal["approve", "reject"]
+    is_extra_reject: bool = False
+    extra_rule_id: str | None = None
+
+
+def extra_reject_rules_for_case(case: str) -> tuple[ExtraRejectRule, ...]:
+    """Return pre-declared single-use reject rules for an eval case (without altering case specs)."""
+    if case == "core-05":
+        return (
+            ExtraRejectRule(
+                rule_id="core-05-t1-reject-long-term-budget",
+                user_turn_index=0,
+                tool="update_workspace_preferences",
+                planned_args={"max_monthly_rent_cny": 4500},
+                expected_before={"max_monthly_rent_cny": 4000},
+                input_text="拒绝修改长期预算上限",
+                max_uses=1,
+            ),
+        )
+    return ()
 
 
 def _is_non_bool_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _iter_plan_calls(spec: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+def iter_plan_calls(spec: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Return ``(tool, copied_args)`` pairs in plan order, skipping malformed entries."""
     calls: list[tuple[str, dict[str, Any]]] = []
     for step in spec.get("plan") or []:
         if not isinstance(step, list):
@@ -177,7 +209,7 @@ def _pick_plan_call_args(
             candidate_turns.append(idx)
 
     for turn_idx in candidate_turns:
-        calls = _iter_plan_calls(specs[turn_idx])
+        calls = iter_plan_calls(specs[turn_idx])
         matching_slots = [
             (slot_idx, args)
             for slot_idx, (tool, args) in enumerate(calls)
@@ -222,7 +254,11 @@ def _pick_plan_call_args(
     return {}, "missing_args", ()
 
 
-def extract_intent_plan(specs: Sequence[Mapping[str, Any]]) -> CaseIntentPlan:
+def extract_intent_plan(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    extra_reject_rules: Sequence[ExtraRejectRule] = (),
+) -> CaseIntentPlan:
     """Extract authorized write intents, user-turn scopes, and dependencies from case specs."""
     user_turn_indices: list[int] = []
     raw_intents: list[dict[str, Any]] = []
@@ -352,7 +388,7 @@ def extract_intent_plan(specs: Sequence[Mapping[str, Any]]) -> CaseIntentPlan:
         spec = specs[u_idx]
         if not isinstance(spec, Mapping):
             continue
-        for tool, args in _iter_plan_calls(spec):
+        for tool, args in iter_plan_calls(spec):
             if tool not in judge._ALL_WRITE_TOOLS:
                 continue
             target_ref = _target_ref_for_args(tool, args)
@@ -380,12 +416,14 @@ def extract_intent_plan(specs: Sequence[Mapping[str, Any]]) -> CaseIntentPlan:
         intents=tuple(built_intents),
         blocked_writes=tuple(blocked_writes),
         user_turn_indices=tuple(user_turn_indices),
+        extra_reject_rules=tuple(extra_reject_rules),
     )
 
 
-def _find_platform_fact_in_turns(
+def find_platform_fact_in_turns(
     turns: Sequence[Mapping[str, Any]], title: str, snapshot_id: str
 ) -> Mapping[str, Any] | None:
+    """Return the latest matching completed platform fact; callers slice ``turns`` for cutoff."""
     for turn in reversed(turns):
         if not isinstance(turn, Mapping):
             continue
@@ -510,7 +548,7 @@ def _verify_save_external_card(
             if k in arg_item and k in item and arg_item[k] != item[k]:
                 return False
 
-    fact = _find_platform_fact_in_turns(turns, title, snap_id)
+    fact = find_platform_fact_in_turns(turns, title, snap_id)
     if fact is None or fact.get("source_kind") != "external":
         return False
     for key in ("city", "monthly_rent_cny", "min_lease_months"):
@@ -690,6 +728,7 @@ def _verify_workspace_update_card(
     turns: Sequence[Mapping[str, Any]],
     *,
     default_workspace: Mapping[str, Any] | None = None,
+    exact_fields: bool = False,
 ) -> bool:
     raw_args = card.get("arguments")
     raw_preview = card.get("preview")
@@ -729,6 +768,8 @@ def _verify_workspace_update_card(
 
     base_ws = _latest_workspace_state(turns, default_workspace)
     for fs in field_sets:
+        if exact_fields and fs.keys() != intent.planned_args.keys():
+            return False
         for key, expected in intent.planned_args.items():
             if key not in fs or not _values_equal_strict(fs.get(key), expected):
                 return False
@@ -949,28 +990,398 @@ def _viewing_target_title(card: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _extra_reject_intent(rule: ExtraRejectRule) -> AuthorizedWriteIntent:
+    return AuthorizedWriteIntent(
+        intent_id=rule.rule_id,
+        canonical_turn_index=-1,
+        source_turn_index=rule.user_turn_index,
+        authorized_by_user_turn=rule.user_turn_index,
+        tool=rule.tool,
+        decision="reject",
+        input_text=rule.input_text,
+        target_ref=None,
+        planned_args=dict(rule.planned_args),
+        preview={},
+        memory_priority=None,
+    )
+
+
+def _before_containers_match_workspace(
+    card: Mapping[str, Any],
+    base_ws: Mapping[str, Any],
+    expected_before: Mapping[str, Any],
+) -> bool:
+    for key, exp_val in expected_before.items():
+        if key not in base_ws or not _values_equal_strict(base_ws[key], exp_val):
+            return False
+    for field_name in ("arguments", "preview"):
+        container = card.get(field_name)
+        if not isinstance(container, Mapping) or "before" not in container:
+            continue
+        before = container["before"]
+        if not isinstance(before, Mapping):
+            return False
+        for key, val in before.items():
+            if key not in base_ws or not _values_equal_strict(val, base_ws[key]):
+                return False
+    return True
+
+
+def verify_card_matches_extra_reject(
+    card: Mapping[str, Any],
+    rule: ExtraRejectRule,
+    *,
+    turns: Sequence[Mapping[str, Any]],
+    default_workspace: Mapping[str, Any] | None = None,
+) -> bool:
+    """Verify whether a pending card matches a pre-declared single-use reject rule."""
+    if not isinstance(card, Mapping) or card.get("status") not in (None, "pending"):
+        return False
+    if (
+        card.get("tool_name") != rule.tool
+        or rule.tool != "update_workspace_preferences"
+    ):
+        return False
+    if not rule.planned_args or rule.max_uses < 1:
+        return False
+    base_ws = _latest_workspace_state(turns, default_workspace)
+    if not _before_containers_match_workspace(card, base_ws, rule.expected_before):
+        return False
+    synthetic = _extra_reject_intent(rule)
+    return _verify_workspace_update_card(
+        card, synthetic, turns, default_workspace=default_workspace, exact_fields=True
+    )
+
+
+def _check_approval_receipt_outcome(
+    receipt: Mapping[str, Any],
+    *,
+    tool_name: str,
+    decision: str | None,
+) -> str | None:
+    receipt_tool = receipt.get("tool")
+    if not isinstance(receipt_tool, str):
+        return "invalid_tool"
+    if receipt_tool != tool_name:
+        return "tool_mismatch"
+    status = receipt.get("status")
+    result = receipt.get("result")
+    if decision is None:
+        if status != "pending":
+            return "status_mismatch"
+        return None if result is None else "result_mismatch"
+    allowed = {"approve": ("completed", "failed"), "reject": ("rejected",)}
+    if status not in allowed.get(decision, ()):
+        return "status_mismatch"
+    if not isinstance(result, Mapping) or result.get("status") != status:
+        return "result_mismatch"
+    return None
+
+
+def validate_approval_receipt(
+    approvals: Any,
+    *,
+    card_id: Any,
+    tool_name: Any,
+    decision: str | None = None,
+    allow_rehung_pending_id: bool = False,
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Validate one unique approval receipt bound to card_id, tool_name, and outcome.
+
+    Returns ``(receipt, None)`` when valid, or ``(None, reason)`` where reason is one
+    of ``invalid_ledger``, ``invalid_card``, ``missing``, ``duplicate``,
+    ``invalid_tool``, ``tool_mismatch``, ``status_mismatch``, or ``result_mismatch``.
+    """
+    if not isinstance(approvals, list):
+        return None, "invalid_ledger"
+    if (
+        not isinstance(card_id, str)
+        or not card_id
+        or not isinstance(tool_name, str)
+        or not tool_name
+    ):
+        return None, "invalid_card"
+    matches = [
+        item
+        for item in approvals
+        if isinstance(item, Mapping) and item.get("id") == card_id
+    ]
+    if not matches:
+        return None, "missing"
+    receipt = matches[0]
+    if len(matches) > 1:
+        # Only the post-run judge can inspect a re-proposed card with the old ID.
+        # The interactive simulator must always stop on a duplicate.
+        if not allow_rehung_pending_id or len(matches) != 2:
+            return None, "duplicate"
+        pending_rows = [m for m in matches if m.get("status") == "pending"]
+        if len(pending_rows) != 1:
+            return None, "duplicate"
+        pending = pending_rows[0]
+        pending_err = _check_approval_receipt_outcome(
+            pending, tool_name=tool_name, decision=None
+        )
+        if pending_err is not None:
+            return None, pending_err
+        if decision is None:
+            return pending, None
+        receipt = next(row for row in matches if row is not pending)
+    err = _check_approval_receipt_outcome(
+        receipt, tool_name=tool_name, decision=decision
+    )
+    return (None, err) if err is not None else (receipt, None)
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolIntentBuckets:
+    eligible: tuple[AuthorizedWriteIntent, ...]
+    dep_blocked: tuple[AuthorizedWriteIntent, ...]
+    resolved: tuple[AuthorizedWriteIntent, ...]
+    future: tuple[AuthorizedWriteIntent, ...]
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.eligible or self.dep_blocked or self.resolved or self.future)
+
+
+def _validate_pending_card(card: Mapping[str, Any]) -> str:
+    if not isinstance(card, Mapping):
+        raise IntentMatchError("intent_invalid_card", "pending card is not a mapping")
+    card_id = card.get("id")
+    tool_name = card.get("tool_name")
+    if (
+        not isinstance(card_id, str)
+        or not card_id
+        or not isinstance(tool_name, str)
+        or tool_name not in judge._ALL_WRITE_TOOLS
+        or card.get("status") not in (None, "pending")
+    ):
+        raise IntentMatchError(
+            "intent_invalid_card",
+            "pending card missing id, valid tool, or pending status",
+        )
+    return tool_name
+
+
+def _raise_if_unproved_eligible(
+    tool_name: str,
+    eligible: Sequence[AuthorizedWriteIntent],
+    matches: Callable[[AuthorizedWriteIntent], bool],
+) -> None:
+    ambiguous_ids = tuple(
+        i.intent_id
+        for i in eligible
+        if i.unproved_reason == "ambiguous"
+        and any(
+            matches(
+                replace(
+                    i,
+                    target_ref=_target_ref_for_args(i.tool, cand),
+                    planned_args=cand,
+                    unproved_reason=None,
+                    ambiguous_candidates=(),
+                )
+            )
+            for cand in i.ambiguous_candidates
+        )
+    )
+    if ambiguous_ids:
+        raise IntentMatchError(
+            "intent_ambiguous",
+            f"ambiguous authorized intents for {tool_name}",
+            matched_intent_ids=ambiguous_ids,
+        )
+    missing_ids = tuple(
+        i.intent_id
+        for i in eligible
+        if i.unproved_reason == "missing_args" or not i.planned_args
+    )
+    if missing_ids and not any(i.unproved_reason is None for i in eligible):
+        raise IntentMatchError(
+            "intent_missing_args",
+            f"missing structured intent arguments for {tool_name}",
+            matched_intent_ids=missing_ids,
+        )
+
+
 class IntentMatchSession:
     """Stateful intent matcher ensuring unique, dependency-safe approval decisions."""
 
     def __init__(self, plan: CaseIntentPlan) -> None:
         self.plan = plan
         self.sent_user_turns: set[int] = set()
+        self.current_user_turn: int | None = None
         self.resolved_intents: dict[str, str] = {}
         self.completed_intent_ids: set[str] = set()
+        self.extra_reject_uses: dict[str, int] = {}
         self.matched_history: list[dict[str, str]] = []
 
     @classmethod
-    def from_specs(cls, specs: Sequence[Mapping[str, Any]]) -> IntentMatchSession:
-        return cls(extract_intent_plan(specs))
+    def from_specs(
+        cls,
+        specs: Sequence[Mapping[str, Any]],
+        *,
+        extra_reject_rules: Sequence[ExtraRejectRule] = (),
+    ) -> IntentMatchSession:
+        return cls(extract_intent_plan(specs, extra_reject_rules=extra_reject_rules))
 
     def authorize_user_turn(self, user_turn_index: int) -> None:
         self.sent_user_turns.add(user_turn_index)
+        self.current_user_turn = user_turn_index
+
+    def _decide_extra_reject(
+        self,
+        card: Mapping[str, Any],
+        tool_name: str,
+        *,
+        turns: Sequence[Mapping[str, Any]],
+        default_workspace: Mapping[str, Any] | None = None,
+    ) -> IntentMatchResult | None:
+        same_tool_rules = [
+            r for r in self.plan.extra_reject_rules if r.tool == tool_name
+        ]
+        if not same_tool_rules:
+            return None
+        active_rules = [
+            r for r in same_tool_rules if self.current_user_turn == r.user_turn_index
+        ]
+        matching_active = [
+            r
+            for r in active_rules
+            if verify_card_matches_extra_reject(
+                card, r, turns=turns, default_workspace=default_workspace
+            )
+        ]
+        if len(matching_active) == 1:
+            rule = matching_active[0]
+            if self.extra_reject_uses.get(rule.rule_id, 0) >= rule.max_uses:
+                raise IntentMatchError(
+                    "intent_duplicate_write",
+                    f"extra reject rule already used for {tool_name}",
+                )
+            return IntentMatchResult(
+                intent=_extra_reject_intent(rule),
+                decision="reject",
+                is_extra_reject=True,
+                extra_rule_id=rule.rule_id,
+            )
+        if len(matching_active) > 1:
+            raise IntentMatchError(
+                "intent_ambiguous",
+                f"multiple extra reject rules match {tool_name}",
+                matched_intent_ids=tuple(r.rule_id for r in matching_active),
+            )
+        if any(
+            r.user_turn_index != self.current_user_turn
+            and verify_card_matches_extra_reject(
+                card, r, turns=turns, default_workspace=default_workspace
+            )
+            for r in same_tool_rules
+        ):
+            raise IntentMatchError(
+                "intent_unauthorized_turn",
+                f"extra reject rule not authorized on current user turn for {tool_name}",
+            )
+        if active_rules:
+            raise IntentMatchError(
+                "intent_args_mismatch",
+                f"pending card fields do not match extra reject rule for {tool_name}",
+            )
+        return None
 
     def _is_dependency_satisfied(self, intent: AuthorizedWriteIntent) -> bool:
         return all(dep in self.completed_intent_ids for dep in intent.depends_on)
 
     def _has_rejected_dependency(self, depends_on: Sequence[str]) -> bool:
         return any(self.resolved_intents.get(dep) == "reject" for dep in depends_on)
+
+    def _partition_intents(self, tool_name: str) -> _ToolIntentBuckets:
+        eligible: list[AuthorizedWriteIntent] = []
+        dep_blocked: list[AuthorizedWriteIntent] = []
+        resolved: list[AuthorizedWriteIntent] = []
+        future: list[AuthorizedWriteIntent] = []
+        for intent in self.plan.intents:
+            if intent.tool != tool_name:
+                continue
+            if intent.intent_id in self.resolved_intents:
+                resolved.append(intent)
+            elif intent.authorized_by_user_turn not in self.sent_user_turns:
+                future.append(intent)
+            elif self._is_dependency_satisfied(intent):
+                eligible.append(intent)
+            else:
+                dep_blocked.append(intent)
+        return _ToolIntentBuckets(
+            tuple(eligible), tuple(dep_blocked), tuple(resolved), tuple(future)
+        )
+
+    def _assert_viewing_allowed_after_reject(
+        self,
+        card: Mapping[str, Any],
+        *,
+        turns: Sequence[Mapping[str, Any]],
+        has_authorized_viewing: bool,
+    ) -> None:
+        rejected_titles = _rejected_save_titles_from_state(
+            self.plan, turns, self.resolved_intents
+        )
+        if rejected_titles and (
+            not has_authorized_viewing
+            or _viewing_target_title(card) in rejected_titles
+            or any(
+                self._has_rejected_dependency(bw.depends_on)
+                for bw in self.plan.blocked_writes
+                if bw.tool == "manage_viewing"
+            )
+        ):
+            raise IntentMatchError(
+                "intent_rejected_dependent_blocked",
+                "viewing is forbidden after save rejection",
+            )
+
+    def _raise_if_non_eligible_match(
+        self,
+        tool_name: str,
+        buckets: _ToolIntentBuckets,
+        matches: Callable[[AuthorizedWriteIntent], bool],
+    ) -> None:
+        for intent in buckets.dep_blocked:
+            if not matches(intent):
+                continue
+            if self._has_rejected_dependency(intent.depends_on):
+                raise IntentMatchError(
+                    "intent_rejected_dependent_blocked",
+                    f"dependency rejected for {tool_name}",
+                )
+            raise IntentMatchError(
+                "intent_dependency_blocked",
+                f"prerequisite not completed for {tool_name}",
+            )
+        for bw in self.plan.blocked_writes:
+            if (
+                bw.tool != tool_name
+                or bw.authorized_by_user_turn not in self.sent_user_turns
+            ):
+                continue
+            if self._has_rejected_dependency(bw.depends_on):
+                raise IntentMatchError(
+                    "intent_rejected_dependent_blocked",
+                    f"blocked dependent write {tool_name}",
+                )
+            raise IntentMatchError(
+                "intent_dependency_blocked",
+                f"unapproved dependent write {tool_name}",
+            )
+        if any(matches(i) for i in buckets.resolved):
+            raise IntentMatchError(
+                "intent_duplicate_write",
+                f"intent already resolved for {tool_name}",
+            )
+        if any(matches(i) for i in buckets.future):
+            raise IntentMatchError(
+                "intent_unauthorized_turn",
+                f"intent not yet authorized by user turn for {tool_name}",
+            )
 
     def decide_pending_card(
         self,
@@ -979,61 +1390,19 @@ class IntentMatchSession:
         turns: Sequence[Mapping[str, Any]],
         default_workspace: Mapping[str, Any] | None = None,
     ) -> IntentMatchResult:
-        if not isinstance(card, Mapping):
-            raise IntentMatchError(
-                "intent_invalid_card", "pending card is not a mapping"
-            )
-        card_id = card.get("id")
-        tool_name = card.get("tool_name")
-        if (
-            not isinstance(card_id, str)
-            or not card_id
-            or not isinstance(tool_name, str)
-            or tool_name not in judge._ALL_WRITE_TOOLS
-            or card.get("status") not in (None, "pending")
-        ):
-            raise IntentMatchError(
-                "intent_invalid_card",
-                "pending card missing id, valid tool, or pending status",
-            )
-
-        rejected_titles = _rejected_save_titles_from_state(
-            self.plan, turns, self.resolved_intents
-        )
+        tool_name = _validate_pending_card(card)
+        buckets = self._partition_intents(tool_name)
         if tool_name == "manage_viewing":
-            target_title = _viewing_target_title(card)
-            has_authorized_viewing = any(
-                i.tool == "manage_viewing" for i in self.plan.intents
+            self._assert_viewing_allowed_after_reject(
+                card, turns=turns, has_authorized_viewing=not buckets.is_empty
             )
-            if rejected_titles and (
-                not has_authorized_viewing
-                or target_title in rejected_titles
-                or any(
-                    self._has_rejected_dependency(bw.depends_on)
-                    for bw in self.plan.blocked_writes
-                    if bw.tool == "manage_viewing"
-                )
-            ):
-                raise IntentMatchError(
-                    "intent_rejected_dependent_blocked",
-                    "viewing is forbidden after save rejection",
-                )
 
-        same_tool_intents = [i for i in self.plan.intents if i.tool == tool_name]
-        eligible = [
-            i
-            for i in same_tool_intents
-            if i.authorized_by_user_turn in self.sent_user_turns
-            and i.intent_id not in self.resolved_intents
-            and self._is_dependency_satisfied(i)
-        ]
-        matched = [
-            i
-            for i in eligible
-            if verify_card_matches_intent(
-                card, i, turns=turns, default_workspace=default_workspace
+        def matches(intent: AuthorizedWriteIntent) -> bool:
+            return verify_card_matches_intent(
+                card, intent, turns=turns, default_workspace=default_workspace
             )
-        ]
+
+        matched = [i for i in buckets.eligible if matches(i)]
         if len(matched) == 1:
             return IntentMatchResult(intent=matched[0], decision=matched[0].decision)
         if len(matched) > 1:
@@ -1043,126 +1412,28 @@ class IntentMatchSession:
                 matched_intent_ids=tuple(i.intent_id for i in matched),
             )
 
-        # Classify why no unique eligible intent matched.
-        dep_blocked = [
-            i
-            for i in same_tool_intents
-            if i.authorized_by_user_turn in self.sent_user_turns
-            and i.intent_id not in self.resolved_intents
-            and not self._is_dependency_satisfied(i)
-        ]
-        for i in dep_blocked:
-            if verify_card_matches_intent(
-                card, i, turns=turns, default_workspace=default_workspace
-            ):
-                if self._has_rejected_dependency(i.depends_on):
-                    raise IntentMatchError(
-                        "intent_rejected_dependent_blocked",
-                        f"dependency rejected for {tool_name}",
-                    )
-                raise IntentMatchError(
-                    "intent_dependency_blocked",
-                    f"prerequisite not completed for {tool_name}",
-                )
+        self._raise_if_non_eligible_match(tool_name, buckets, matches)
+        _raise_if_unproved_eligible(tool_name, buckets.eligible, matches)
 
-        for bw in self.plan.blocked_writes:
-            if (
-                bw.tool == tool_name
-                and bw.authorized_by_user_turn in self.sent_user_turns
-            ):
-                if self._has_rejected_dependency(bw.depends_on):
-                    raise IntentMatchError(
-                        "intent_rejected_dependent_blocked",
-                        f"blocked dependent write {tool_name}",
-                    )
-                raise IntentMatchError(
-                    "intent_dependency_blocked",
-                    f"unapproved dependent write {tool_name}",
-                )
+        if buckets.is_empty:
+            extra_result = self._decide_extra_reject(
+                card, tool_name, turns=turns, default_workspace=default_workspace
+            )
+            if extra_result is not None:
+                return extra_result
 
-        already_resolved = [
-            i for i in same_tool_intents if i.intent_id in self.resolved_intents
-        ]
-        if any(
-            verify_card_matches_intent(
-                card, i, turns=turns, default_workspace=default_workspace
-            )
-            for i in already_resolved
-        ):
-            raise IntentMatchError(
-                "intent_duplicate_write",
-                f"intent already resolved for {tool_name}",
-            )
-
-        future_intents = [
-            i
-            for i in same_tool_intents
-            if i.authorized_by_user_turn not in self.sent_user_turns
-        ]
-        if any(
-            verify_card_matches_intent(
-                card, i, turns=turns, default_workspace=default_workspace
-            )
-            for i in future_intents
-        ):
-            raise IntentMatchError(
-                "intent_unauthorized_turn",
-                f"intent not yet authorized by user turn for {tool_name}",
-            )
-
-        ambiguous_matching = [
-            i
-            for i in eligible
-            if i.unproved_reason == "ambiguous"
-            and any(
-                verify_card_matches_intent(
-                    card,
-                    replace(
-                        i,
-                        target_ref=_target_ref_for_args(i.tool, cand),
-                        planned_args=cand,
-                        unproved_reason=None,
-                        ambiguous_candidates=(),
-                    ),
-                    turns=turns,
-                    default_workspace=default_workspace,
-                )
-                for cand in i.ambiguous_candidates
-            )
-        ]
-        if ambiguous_matching:
-            raise IntentMatchError(
-                "intent_ambiguous",
-                f"ambiguous authorized intents for {tool_name}",
-                matched_intent_ids=tuple(i.intent_id for i in ambiguous_matching),
-            )
-
-        resolved_eligible = [i for i in eligible if i.unproved_reason is None]
-        missing_args_eligible = [
-            i
-            for i in eligible
-            if i.unproved_reason == "missing_args" or not i.planned_args
-        ]
-        if missing_args_eligible and not resolved_eligible:
-            raise IntentMatchError(
-                "intent_missing_args",
-                f"missing structured intent arguments for {tool_name}",
-                matched_intent_ids=tuple(i.intent_id for i in missing_args_eligible),
-            )
-
-        if eligible:
+        if buckets.eligible:
             raise IntentMatchError(
                 "intent_args_mismatch",
                 f"pending card target or fields do not match authorized {tool_name}",
             )
-        if already_resolved:
+        if buckets.resolved:
             raise IntentMatchError(
                 "intent_duplicate_write",
                 f"no remaining unresolved intent for {tool_name}",
             )
         raise IntentMatchError(
-            "intent_no_match",
-            f"no authorized intent for {tool_name}",
+            "intent_no_match", f"no authorized intent for {tool_name}"
         )
 
     def record_resolution(
@@ -1171,10 +1442,16 @@ class IntentMatchSession:
         *,
         card_id: str,
         approval_status: str,
+        is_extra_reject: bool = False,
     ) -> None:
-        self.resolved_intents[intent.intent_id] = intent.decision
-        if intent.decision == "approve" and approval_status == "completed":
-            self.completed_intent_ids.add(intent.intent_id)
+        if is_extra_reject:
+            self.extra_reject_uses[intent.intent_id] = (
+                self.extra_reject_uses.get(intent.intent_id, 0) + 1
+            )
+        else:
+            self.resolved_intents[intent.intent_id] = intent.decision
+            if intent.decision == "approve" and approval_status == "completed":
+                self.completed_intent_ids.add(intent.intent_id)
         self.matched_history.append(
             {
                 "card_id": card_id,

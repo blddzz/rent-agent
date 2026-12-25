@@ -4,7 +4,7 @@ import pytest
 
 from app import agent_core as core
 from app import db
-from app.llm import ToolCallBlock
+from app.llm import ToolCallBlock, ToolResultBlock
 from tests.support.scripted_model import ScriptedModelProvider, ScriptedStep
 
 
@@ -81,10 +81,12 @@ def decide(kernel, card, decision="approve"):
     )
 
 
-def script():
+def script(*more_calls):
     return ScriptedModelProvider(
         steps=[
-            ScriptedStep(tool_calls=(note(1), note(2)), stop_reason="tool_use"),
+            ScriptedStep(
+                tool_calls=(note(1), note(2), *more_calls), stop_reason="tool_use"
+            ),
             ScriptedStep(chunks=("done",), stop_reason="stop"),
         ]
     )
@@ -135,6 +137,10 @@ def test_dispatch_failure_closes_pairs_and_task(setup):
     assert view.active_task is view.pending_approval is None
     assert view.approval_history[0].status == "failed"
     assert statuses(kernel, sid) == ["failed", "skipped"]
+    assert [r.content for r in _tool_results(view)] == [
+        "写入失败，未生效，请重新核对当前事实。",
+        "原计划已跳过，请重新规划。",
+    ]
     assert len(model.requests) == 1
 
 
@@ -172,7 +178,18 @@ def test_competing_claims_bind_new_boot_and_execute_once(setup):
         assert conn.execute("SELECT * FROM notes").fetchall() == [("1",)]
 
 
-@pytest.mark.parametrize("case", ["reject", "receipt", "partial", "stale", "permanent"])
+def _tool_results(source):
+    return [
+        block
+        for message in source.messages
+        for block in message.content
+        if isinstance(block, ToolResultBlock)
+    ]
+
+
+@pytest.mark.parametrize(
+    "case", ["reject", "receipt", "partial", "stale", "permanent", "queued"]
+)
 def test_replanning_and_rollback(setup, case):
     path, make = setup
     model = script()
@@ -185,6 +202,7 @@ def test_replanning_and_rollback(setup, case):
 
     kernel = make(model, writer=writer)
     sid = start(kernel)
+    pending = kernel.get_session_view("scope", sid).pending_approval
     if case in ("receipt", "permanent"):
         with sqlite3.connect(path) as conn:
             condition = (
@@ -192,18 +210,33 @@ def test_replanning_and_rollback(setup, case):
             )
             conn.execute(f"""CREATE TRIGGER fail_result BEFORE INSERT ON messages
                 WHEN NEW.kind='tool_result' {condition} BEGIN SELECT RAISE(ABORT,'failure'); END""")
-    decide(
-        kernel,
-        kernel.get_session_view("scope", sid).pending_approval,
-        "reject" if case == "reject" else "approve",
-    )
+    if case == "queued":
+        # New instructions arrive after the approval claim, before execution.
+        queue = []
+        kernel = make(model, dispatcher=queue.append, writer=writer)
+        decide(kernel, pending)
+        kernel.steer_task(
+            "scope",
+            sid,
+            task_id=pending.task_id,
+            history_generation=0,
+            client_request_id="queued-steer",
+            text="change plan",
+        )
+        queue.pop()()
+    else:
+        decide(kernel, pending, "reject" if case == "reject" else "approve")
     view = kernel.get_session_view("scope", sid)
     assert view.active_task is view.pending_approval is None
-    expected = {"reject": "rejected", "partial": "completed"}.get(case, "failed")
+    expected = {
+        "reject": "rejected",
+        "partial": "completed",
+        "queued": "completed",
+    }.get(case, "failed")
     assert view.approval_history[0].status == expected
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT * FROM notes").fetchall() == (
-            [("1",)] if case == "partial" else []
+            [("1",)] if case in ("partial", "queued") else []
         )
     if case == "permanent":
         assert len(model.requests) == 1
@@ -211,6 +244,49 @@ def test_replanning_and_rollback(setup, case):
         assert statuses(kernel, sid) == [expected, "skipped"]
         assert len(model.requests) == 2
         assert "hidden" not in str(model.requests)
+        results = _tool_results(model.requests[1])
+        assert [(r.tool_call_id, r.is_error) for r in results] == [
+            ("1", case not in ("partial", "queued")),
+            ("2", True),
+        ]
+        if case == "reject":
+            assert "用户已拒绝" in results[0].content
+            assert "本调用未执行" in results[1].content
+        else:
+            assert results[0].content == (
+                "写入失败，未生效，请重新核对当前事实。"
+                if expected == "failed"
+                else "saved"
+            )
+            assert results[1].content == "原计划已跳过，请重新规划。"
+
+
+def test_reject_multiple_skipped_keeps_planning_guidance_once(setup):
+    path, make = setup
+    model = script(note(3))
+    kernel = make(model)
+    sid = start(kernel)
+    decide(kernel, kernel.get_session_view("scope", sid).pending_approval, "reject")
+    view = kernel.get_session_view("scope", sid)
+    assert view.active_task is view.pending_approval is None
+    assert statuses(kernel, sid) == ["rejected", "skipped", "skipped"]
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT * FROM notes").fetchall() == []
+    results = _tool_results(model.requests[1])
+    assert [(r.tool_call_id, r.is_error) for r in results] == [
+        ("1", True),
+        ("2", True),
+        ("3", True),
+    ]
+    rejected, skipped, other = results
+    assert "本轮不要再次提出此操作" in rejected.content
+    assert "跳过依赖" in rejected.content
+    assert "未完成的独立事项" in rejected.content
+    assert "逐项审批" in rejected.content
+    assert skipped.content == other.content
+    assert skipped.content.startswith("原计划已跳过")
+    assert "跳过不代表用户拒绝" in skipped.content
+    assert "独立事项" not in skipped.content
 
 
 def test_twelfth_mixed_batch_resumes_at_exact_offset(setup):

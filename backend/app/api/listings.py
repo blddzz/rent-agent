@@ -18,6 +18,8 @@ from app.rental import comparison, listings
 from app.rental.commute import MapProvider, MapResolveRequest, MapResolveResult
 from app.rental.workspaces import DEFAULT_WORKSPACE, WORKSPACE_ID_PATTERN
 
+_shared_routes = APIRouter()
+shared_router = APIRouter(prefix="/api")
 router = APIRouter(prefix="/api")
 WorkspaceQuery = Annotated[str, Query(pattern=WORKSPACE_ID_PATTERN)]
 
@@ -121,7 +123,7 @@ def translate_listing_errors():
         ) from error
 
 
-@router.get("/listings")
+@_shared_routes.get("/listings")
 def get_listings(
     response: Response, workspace_id: WorkspaceQuery = DEFAULT_WORKSPACE
 ) -> list[listings.Listing]:
@@ -132,7 +134,7 @@ def get_listings(
         return listings.list_listings(workspace_id=workspace_id)
 
 
-@router.get("/listings/search")
+@_shared_routes.get("/listings/search")
 def search_listings(
     filters: Annotated[listings.ListingFilters, Depends()],
     response: Response,
@@ -143,7 +145,7 @@ def search_listings(
         return listings.search_listings(filters, workspace_id=workspace_id)
 
 
-@router.post("/listings", status_code=201)
+@_shared_routes.post("/listings", status_code=201)
 def create_listing(
     data: listings.ListingInput, workspace_id: WorkspaceQuery = DEFAULT_WORKSPACE
 ) -> listings.Listing:
@@ -151,7 +153,7 @@ def create_listing(
         return listings.import_listing(data, workspace_id=workspace_id)
 
 
-@router.get("/listings/external/search")
+@_shared_routes.get("/listings/external/search")
 def external_listings(
     query: Annotated[listing_sources.ExternalSearchQuery, Query()], response: Response
 ) -> listing_sources.ExternalSearchResult:
@@ -224,11 +226,11 @@ def disconnect_external_auth(
         )
 
 
-router.include_router(_stream_router)
-router.include_router(_auth_router)
+_shared_routes.include_router(_stream_router)
+_shared_routes.include_router(_auth_router)
 
 
-@router.get("/listings/external/sources")
+@_shared_routes.get("/listings/external/sources")
 def external_listing_sources(
     response: Response, city: Annotated[listings.ShortText | None, Query()] = None
 ) -> listing_sources.ExternalSources:
@@ -236,7 +238,7 @@ def external_listing_sources(
     return listing_sources.external_sources(city)
 
 
-@router.post("/listings/external/save", status_code=201)
+@_shared_routes.post("/listings/external/save", status_code=201)
 def add_external_listing(
     data: listing_sources.ExternalSave,
     request: Request,
@@ -261,7 +263,7 @@ async def compare_listings(
         return await comparison.compare_listings(data, provider)
 
 
-@router.post("/listings/map/resolve")
+@_shared_routes.post("/listings/map/resolve")
 async def resolve_listings_map(
     data: MapResolveRequest,
     provider: Annotated[MapProvider, Depends(get_map_provider)],
@@ -271,7 +273,7 @@ async def resolve_listings_map(
     return await provider.resolve_map(data.items, data.destination)
 
 
-@router.post("/listings/demo/seed")
+@_shared_routes.post("/listings/demo/seed")
 def seed_demo_listings_endpoint(
     response: Response,
     workspace_id: WorkspaceQuery = DEFAULT_WORKSPACE,
@@ -281,6 +283,11 @@ def seed_demo_listings_endpoint(
         return listings.seed_demo_for_workspace(workspace_id=workspace_id)
 
 
+shared_router.include_router(_shared_routes)
+router.include_router(_shared_routes)
+
+
+# Legacy V1-only routes without mandatory workspace scoping; V2 mounts shared_router instead.
 @router.patch("/listings/{listing_id}")
 def correct_listing(
     listing_id: Annotated[str, Path(min_length=1, max_length=32)],

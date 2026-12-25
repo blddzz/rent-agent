@@ -1286,18 +1286,20 @@ def test_diagnostics_attribution_counterexamples_and_closed_error_codes(
     real_from_specs = v2_dialogue_intents.IntentMatchSession.from_specs
 
     def from_specs_missing_args(
-        cls: type[Any], specs: Any
+        cls: type[v2_dialogue_intents.IntentMatchSession],
+        specs: Any,
+        *,
+        extra_reject_rules: Any = (),
     ) -> v2_dialogue_intents.IntentMatchSession:
-        session = real_from_specs(specs)
+        session = real_from_specs(specs, extra_reject_rules=extra_reject_rules)
         updated_intents = tuple(
             replace(intent, planned_args={}, unproved_reason="missing_args")
             if idx == 0
             else intent
             for idx, intent in enumerate(session.plan.intents)
         )
-        return v2_dialogue_intents.IntentMatchSession(
-            replace(session.plan, intents=updated_intents)
-        )
+        session.plan = replace(session.plan, intents=updated_intents)
+        return session
 
     monkeypatch.setattr(
         v2_dialogue_intents.IntentMatchSession,
@@ -1723,3 +1725,407 @@ def test_partial_timeout_turn_is_reported_once_with_sanitized_trace(
             }
         ]
         _assert_no_markers(json.dumps(report, ensure_ascii=False))
+
+
+_VALID_SOURCE = "手录房源：手录庭院，杭州，月租3500，租期6个月"
+_SLOT = {
+    "starts_at": "2035-06-05T09:00:00+08:00",
+    "ends_at": "2035-06-05T09:30:00+08:00",
+}
+_FULL_EXTRACTED = {
+    "title": "手录庭院",
+    "city": "杭州",
+    "monthly_rent_cny": 3500,
+    "monthly_management_fee_cny": 0,
+}
+
+
+@pytest.mark.parametrize(
+    ("tool", "raw_args", "valid", "nested_key", "missing"),
+    [
+        (
+            "import_listing",
+            {"source_text": "demo", "extracted": {}},
+            False,
+            "extracted",
+            ["title", "city", "monthly_rent_cny"],
+        ),
+        (
+            "import_listing",
+            {"source_text": _VALID_SOURCE, "extracted": {"title": "手录庭院"}},
+            False,
+            "extracted",
+            ["city", "monthly_rent_cny"],
+        ),
+        (
+            "import_listing",
+            {"source_text": _VALID_SOURCE, "extracted": _FULL_EXTRACTED},
+            True,
+            "extracted",
+            [],
+        ),
+        (
+            "manage_viewing",
+            {"operation": "create", "slot": {}},
+            False,
+            "slot",
+            ["starts_at", "ends_at"],
+        ),
+        ("manage_viewing", {"operation": "create", "slot": _SLOT}, True, "slot", []),
+    ],
+    ids=[
+        "import_empty",
+        "import_partial",
+        "import_valid",
+        "viewing_empty",
+        "viewing_valid",
+    ],
+)
+def test_audit_tool_arguments_nested_required(
+    tool: str,
+    raw_args: dict[str, Any],
+    valid: bool,
+    nested_key: str,
+    missing: list[str],
+) -> None:
+    from evals.v2_dialogue_evidence import audit_tool_arguments
+
+    res = audit_tool_arguments(tool, raw_args)
+    assert res["closed_set_valid"] is valid
+    assert res["missing_required"] == []
+    assert res["per_field"][nested_key]["closed_set_valid"] is valid
+    assert res["per_field"][nested_key]["missing_required"] == missing
+
+
+def test_audit_tool_arguments_boundaries_order_ids_and_privacy() -> None:
+    from types import MappingProxyType
+
+    from evals.v2_dialogue_evidence import (
+        IdAnonymizer,
+        _audit_object,
+        _FieldSpec,
+        audit_tool_arguments,
+    )
+
+    for bad_root in (None, ["bad"], "raw"):
+        root = audit_tool_arguments("import_listing", bad_root)
+        assert not root["closed_set_valid"] and root["type_errors"] == ["<root>"]
+        assert root["missing_required"] == ["source_text", "extracted"]
+        assert root["per_field"] == {}
+    assert audit_tool_arguments("not_a_real_tool", {})["reason"] == "unknown_tool"
+
+    # Multi-level nesting propagates closed_set_valid while keeping missing_required local.
+    leaf = _FieldSpec(
+        kind="object", nested_schema={"req": _FieldSpec(kind="int", required=True)}
+    )
+    deep = _audit_object(
+        {"mid": _FieldSpec(kind="object", nested_schema={"leaf": leaf})},
+        {"mid": {"leaf": {}}},
+        id_anonymizer=IdAnonymizer(),
+        known_fixture_ids=frozenset(),
+    )
+    assert not deep["closed_set_valid"] and deep["missing_required"] == []
+    assert not deep["per_field"]["mid"]["closed_set_valid"]
+    assert deep["per_field"]["mid"]["missing_required"] == []
+    assert deep["per_field"]["mid"]["per_field"]["leaf"]["missing_required"] == ["req"]
+
+    raw_providers = ["anjuke"]
+    s_res = audit_tool_arguments(
+        "search_listings",
+        {
+            "scope": "workspace",
+            "city": None,
+            "page": True,
+            "lease_months": 1.0,
+            "refresh": 1,
+            "skip_district_priority": False,
+            "page_size": 51,
+            "providers": raw_providers,
+            "district_max_rent_overrides": {"西湖": 4500, "sec_1": 0, "sec_2": 2},
+        },
+    )
+    assert list(s_res.keys()) == [
+        "tool",
+        "closed_set_valid",
+        "known_fields",
+        "unknown_fields",
+        "unknown_field_count",
+        "missing_required",
+        "type_errors",
+        "enum_errors",
+        "range_errors",
+        "per_field",
+    ]
+    assert s_res["type_errors"] == ["page", "lease_months", "refresh"]
+    assert s_res["range_errors"] == ["page_size", "district_max_rent_overrides"]
+    assert s_res["per_field"]["city"]["status"] == "explicit_null"
+    assert s_res["per_field"]["skip_district_priority"]["value"] is False
+    assert s_res["per_field"]["district_max_rent_overrides"]["entries"] == {
+        "西湖": 4500,
+        "[REDACTED]": 0,
+        "[REDACTED]_3": 2,
+    }
+    s_res["per_field"]["providers"]["value"].append("mutated")
+    assert raw_providers == ["anjuke"] and "sec_1" not in json.dumps(s_res)
+
+    bad = audit_tool_arguments(
+        "search_listings",
+        {
+            "scope": "sk-secret-leak-999",
+            "providers": ["anjuke", "sk-secret-leak-999", "beike", "bad"],
+            "exclude_ids": ["ok", 1],
+            "district_max_rent_overrides": {"西湖": True},
+        },
+    )
+    assert bad["enum_errors"] == ["scope", "providers"]
+    assert bad["type_errors"] == ["exclude_ids", "district_max_rent_overrides"]
+    assert bad["per_field"]["scope"]["value"] == "[REDACTED]"
+    assert bad["per_field"]["providers"]["valid_items"] == ["anjuke", "beike"]
+    assert bad["per_field"]["providers"]["invalid_item_count"] == 2
+    _assert_no_markers(json.dumps(bad, ensure_ascii=False))
+
+    v_res = audit_tool_arguments(
+        "manage_viewing",
+        {
+            "operation": "create",
+            "appointment_id": "",
+            "slot": {**_SLOT, "starts_at": None},
+        },
+    )
+    assert not v_res["closed_set_valid"] and v_res["type_errors"] == ["slot.starts_at"]
+    assert v_res["per_field"]["slot"]["missing_required"] == []
+    assert (
+        v_res["per_field"]["slot"]["per_field"]["starts_at"]["status"] == "invalid_null"
+    )
+    assert v_res["per_field"]["appointment_id"]["status"] == "invalid"
+
+    anon = IdAnonymizer(prefix="cmp_ref")
+    payload = MappingProxyType(
+        {
+            123: "non_str",
+            "scope": "workspace",
+            "listing_ids": ["raw_1", "fix_1", "sk-secret-leak-999", "", "raw_1"],
+            "snapshot_ids": ["raw_2", "raw_1"],
+            "overrides": MappingProxyType(
+                {
+                    "exclude_ids": ["raw_3", "raw_2"],
+                    "nested_secret": "sk-secret-leak-999",
+                }
+            ),
+        }
+    )
+    cmp_res = audit_tool_arguments(
+        "compare_listings",
+        payload,
+        id_anonymizer=anon,
+        known_fixture_ids=frozenset({"fix_1"}),
+    )
+    assert not cmp_res["closed_set_valid"] and cmp_res["unknown_field_count"] == 2
+    assert cmp_res["unknown_fields"] == ["<unknown_field>", "overrides.<unknown_field>"]
+    assert cmp_res["known_fields"] == [
+        "scope",
+        "listing_ids",
+        "snapshot_ids",
+        "overrides",
+    ]
+    ids_pf = cmp_res["per_field"]["listing_ids"]
+    assert ids_pf["items"] == [
+        "cmp_ref_1",
+        "fix_1",
+        "[REDACTED]",
+        "[REDACTED]",
+        "cmp_ref_1",
+    ]
+    assert (ids_pf["anonymized_count"], ids_pf["redacted_count"]) == (2, 4)
+    assert cmp_res["per_field"]["snapshot_ids"]["items"] == ["cmp_ref_2", "cmp_ref_1"]
+    assert cmp_res["per_field"]["overrides"]["per_field"]["exclude_ids"]["items"] == [
+        "cmp_ref_3",
+        "cmp_ref_2",
+    ]
+    blob = json.dumps(cmp_res, ensure_ascii=False)
+    _assert_no_markers(blob)
+    assert not any(
+        s in blob for s in ("raw_1", "raw_2", "raw_3", "nested_secret", "non_str")
+    )
+
+
+def test_evaluate_platform_providers_order_unknown_and_unmapped() -> None:
+    from evals.v2_dialogue_evidence import evaluate_platform_providers
+
+    seq = ["beike", "anjuke", "beike"]
+    ok_both = [{"provider": p, "status": "ok"} for p in ("beike", "anjuke")]
+    mixed = evaluate_platform_providers(
+        requested_providers=("beike", "unknown_p", "anjuke", "beike"),
+        executed_providers=["beike", "bad_exec", "anjuke", "beike"],
+        source_statuses=ok_both,
+        expected_providers=tuple(seq),
+    )
+    assert mixed["status"] == "mismatched"
+    assert (mixed["requested"], mixed["executed"], mixed["expected"]) == (seq, seq, seq)
+    assert mixed["mismatch_reasons"] == ["invalid_provider_in_request"]
+
+    unk = evaluate_platform_providers(
+        requested_providers=["unknown_req"],
+        executed_providers=[],
+        source_statuses=[],
+        expected_providers=["anjuke"],
+    )
+    assert (unk["status"], unk["requested"], unk["executed"], unk["expected"]) == (
+        "mismatched",
+        [],
+        [],
+        ["anjuke"],
+    )
+    assert unk["mismatch_reasons"] == [
+        "invalid_provider_in_request",
+        "executed_providers_mismatch",
+        "requested_providers_mismatch",
+    ]
+
+    unmapped = evaluate_platform_providers(
+        requested_providers=["anjuke"],
+        executed_providers=["anjuke"],
+        source_statuses=[{"provider": "anjuke", "status": "ok"}],
+        expected_providers=("anjuke",),
+        request_unmapped=True,
+    )
+    assert (unmapped["status"], unmapped["mismatch_reasons"]) == (
+        "missing_evidence",
+        ["unmapped_platform_request_evidence"],
+    )
+    assert (unmapped["requested"], unmapped["executed"], unmapped["expected"]) == (
+        None,
+        ["anjuke"],
+        ["anjuke"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("req", "exe", "exp", "ok", "status", "filtered", "reasons"),
+    [
+        ([], ["unknown_exec"], None, (), "matched", ([], [], None), []),
+        ("anjuke", b"beike", "fang", ("anjuke",), "matched", (None, None, None), []),
+        ("anjuke", None, None, (), "matched", (None, None, None), []),
+        (
+            None,
+            None,
+            None,
+            (),
+            "missing_evidence",
+            (None, None, None),
+            ["missing_platform_provider_evidence"],
+        ),
+        (
+            {"anjuke"},
+            ["anjuke"],
+            ("anjuke",),
+            ("anjuke",),
+            "mismatched",
+            (None, ["anjuke"], ["anjuke"]),
+            ["requested_providers_mismatch"],
+        ),
+    ],
+    ids=["empty", "str_bytes", "str_none", "missing_all", "non_sequence_set"],
+)
+def test_evaluate_platform_providers_empty_missing_and_bad_types(
+    req: Any,
+    exe: Any,
+    exp: Any,
+    ok: tuple[str, ...],
+    status: str,
+    filtered: tuple[Any, ...],
+    reasons: list[str],
+) -> None:
+    from evals.v2_dialogue_evidence import evaluate_platform_providers
+
+    res = evaluate_platform_providers(
+        requested_providers=req,
+        executed_providers=exe,
+        source_statuses=[{"provider": p, "status": "ok"} for p in ok],
+        expected_providers=exp,
+    )
+    assert (res["status"], res["mismatch_reasons"]) == (status, reasons)
+    assert (res["requested"], res["executed"], res["expected"]) == filtered
+
+
+def test_analyze_candidate_sets_redaction_refs_and_privacy() -> None:
+    from evals.v2_dialogue_evidence import IdAnonymizer, analyze_candidate_sets
+
+    def _refs(items: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+        keys = ("id_ref", "snapshot_ref", "title", "title_status", "exclusion_reasons")
+        return [tuple(r[k] for k in keys) for r in items]
+
+    res = analyze_candidate_sets(
+        scope="platform",
+        matches=["安静庭院", "未知房源", "安静庭院", "sk-secret-leak-999", 123],
+        pending=["武林路开间", None, "武林路开间", "私密标题"],
+        empty_reason=None,
+        stats={"page": 1, "page_size": 10, "has_more": False, "excluded_count": 2},
+        match_items=[
+            {"id": "raw_m1", "snapshot_id": "snap_1", "title": "安静庭院"},
+            "skip_non_mapping",
+            {"id": "raw_m1", "snapshot_id": "snap_1", "title": "安静庭院"},
+        ],
+        pending_items=[
+            {"id": "fix_p", "snapshot_id": "snap_p", "title": "未知待补"},
+            None,
+        ],
+        excluded_items=[
+            {
+                "id": "raw_ex",
+                "snapshot_id": "snap_1",
+                "title": "私密排除",
+                "exclusion_reasons": [
+                    {"code": "over_budget"},
+                    {"code": "secret_code"},
+                    "bad_reason",
+                ],
+            },
+            {"id": "raw_ex", "snapshot_id": "snap_ex2", "title": "城北公寓"},
+        ],
+        exclude_ids_applied=["raw_ex", "raw_new", ""],
+        id_anonymizer=IdAnonymizer(prefix="cand_ref"),
+        known_fixture_ids=frozenset({"fix_p"}),
+    )
+
+    assert res["matches"] == [
+        "安静庭院",
+        "[REDACTED]",
+        "安静庭院",
+        "[REDACTED]",
+        "[REDACTED]",
+    ]
+    assert (res["match_count"], res["redacted_match_titles"]) == (5, 3)
+    assert res["pending"] == ["武林路开间", "[REDACTED]", "武林路开间", "[REDACTED]"]
+    assert (res["pending_count"], res["redacted_pending_titles"]) == (4, 2)
+    assert _refs(res["match_refs"]) == [
+        ("cand_ref_1", "cand_ref_2", "安静庭院", "fixture_verified", []),
+        ("cand_ref_1", "cand_ref_2", "安静庭院", "fixture_verified", []),
+    ]
+    assert _refs(res["pending_refs"]) == [
+        ("fix_p", "cand_ref_3", "[REDACTED]", "unverified_free_text", []),
+    ]
+    assert _refs(res["excluded_items"]) == [
+        (
+            "cand_ref_4",
+            "cand_ref_2",
+            "[REDACTED]",
+            "unverified_free_text",
+            ["over_budget"],
+        ),
+        ("cand_ref_4", "cand_ref_5", "城北公寓", "fixture_verified", []),
+    ]
+    assert res["exclude_ids_applied"] == ["cand_ref_4", "cand_ref_6"]
+    blob = json.dumps(res, ensure_ascii=False)
+    _assert_no_markers(blob)
+    leaked = (
+        "raw_m1",
+        "snap_1",
+        "snap_p",
+        "raw_ex",
+        "snap_ex2",
+        "raw_new",
+        "私密",
+        "secret_code",
+    )
+    assert not any(token in blob for token in leaked)

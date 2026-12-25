@@ -10,7 +10,15 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  ref,
+  useId,
+  watch,
+  type ComponentPublicInstance,
+} from 'vue'
 import { ApiError } from './http'
 import {
   createWorkspaceMemory,
@@ -42,6 +50,23 @@ const createError = ref('')
 
 const pinningIds = ref<Set<string>>(new Set())
 const deletingIds = ref<Set<string>>(new Set())
+const pendingDeleteId = ref<string | null>(null)
+const deleteConfirmTitleId = useId()
+const deleteConfirmDescId = useId()
+const cancelDeleteRefs = new Map<string, HTMLButtonElement>()
+const deleteTriggerRefs = new Map<string, HTMLButtonElement>()
+
+function setElementRef(
+  target: Map<string, HTMLButtonElement>,
+  memoryId: string,
+  el: Element | ComponentPublicInstance | null,
+) {
+  if (el && 'focus' in el && typeof el.focus === 'function') {
+    target.set(memoryId, el as HTMLButtonElement)
+  } else {
+    target.delete(memoryId)
+  }
+}
 
 let loadToken = 0
 let statusTimer: ReturnType<typeof setTimeout> | null = null
@@ -73,6 +98,7 @@ function resetTransientState() {
   createError.value = ''
   pinningIds.value = new Set()
   deletingIds.value = new Set()
+  pendingDeleteId.value = null
 }
 
 async function loadMemories(wsId = props.workspaceId, silent = false) {
@@ -85,6 +111,12 @@ async function loadMemories(wsId = props.workspaceId, silent = false) {
     const list = await fetchWorkspaceMemories(wsId)
     if (token !== loadToken || wsId !== props.workspaceId) return
     memories.value = list
+    if (
+      pendingDeleteId.value &&
+      !list.some((item) => item.id === pendingDeleteId.value)
+    ) {
+      pendingDeleteId.value = null
+    }
     loadError.value = ''
   } catch (cause) {
     if (token !== loadToken || wsId !== props.workspaceId) return
@@ -158,6 +190,7 @@ async function togglePin(memory: WorkspaceMemory) {
   const nextPinned = !prevPinned
 
   actionError.value = ''
+  pendingDeleteId.value = null
   const nextBusy = new Set(pinningIds.value)
   nextBusy.add(memory.id)
   pinningIds.value = nextBusy
@@ -188,6 +221,29 @@ async function togglePin(memory: WorkspaceMemory) {
     cleared.delete(memory.id)
     pinningIds.value = cleared
   }
+}
+
+async function requestDeleteMemory(memory: WorkspaceMemory) {
+  if (deletingIds.value.has(memory.id) || pinningIds.value.has(memory.id)) {
+    return
+  }
+  actionError.value = ''
+  pendingDeleteId.value = memory.id
+  await nextTick()
+  cancelDeleteRefs.get(memory.id)?.focus()
+}
+
+async function cancelDeleteMemory(memoryId: string) {
+  if (deletingIds.value.has(memoryId)) return
+  pendingDeleteId.value = null
+  await nextTick()
+  deleteTriggerRefs.get(memoryId)?.focus()
+}
+
+async function confirmRemoveMemory(memory: WorkspaceMemory) {
+  if (pendingDeleteId.value !== memory.id) return
+  pendingDeleteId.value = null
+  await removeMemory(memory)
 }
 
 async function removeMemory(memory: WorkspaceMemory) {
@@ -412,18 +468,24 @@ onBeforeUnmount(() => {
               :aria-pressed="item.pinned"
               :aria-label="item.pinned ? '取消置顶记忆' : '置顶记忆'"
               :title="item.pinned ? '取消置顶' : '置顶此记忆'"
-              :disabled="pinningIds.has(item.id) || deletingIds.has(item.id)"
+              :disabled="
+                pinningIds.has(item.id) ||
+                deletingIds.has(item.id) ||
+                pendingDeleteId === item.id
+              "
               @click="togglePin(item)"
             >
               <Pin :size="12" aria-hidden="true" />
             </button>
             <button
+              :ref="(el) => setElementRef(deleteTriggerRefs, item.id, el)"
               type="button"
               class="ws-memory-icon-btn is-danger"
               aria-label="删除记忆"
               title="删除此记忆"
+              :aria-expanded="pendingDeleteId === item.id"
               :disabled="deletingIds.has(item.id) || pinningIds.has(item.id)"
-              @click="removeMemory(item)"
+              @click="requestDeleteMemory(item)"
             >
               <Trash2 :size="12" aria-hidden="true" />
             </button>
@@ -431,7 +493,98 @@ onBeforeUnmount(() => {
         </div>
 
         <p class="ws-memory-content">{{ item.content }}</p>
+
+        <div
+          v-if="pendingDeleteId === item.id"
+          class="ws-memory-delete-confirm"
+          role="group"
+          :aria-labelledby="deleteConfirmTitleId"
+          :aria-describedby="deleteConfirmDescId"
+        >
+          <div class="ws-memory-delete-copy" role="alert">
+            <strong :id="deleteConfirmTitleId">确认删除这条决策记忆？</strong>
+            <span :id="deleteConfirmDescId">
+              将移除该“{{
+                memoryCategoryLabels[item.category] ?? item.category
+              }}”条目，应用内不可恢复；后续会话不再参考这条记录。
+            </span>
+          </div>
+          <div class="ws-memory-delete-actions">
+            <button
+              :ref="(el) => setElementRef(cancelDeleteRefs, item.id, el)"
+              type="button"
+              class="secondary ws-memory-delete-cancel-btn"
+              :disabled="deletingIds.has(item.id)"
+              @click="cancelDeleteMemory(item.id)"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="ws-memory-delete-confirm-btn"
+              :disabled="deletingIds.has(item.id) || pinningIds.has(item.id)"
+              @click="confirmRemoveMemory(item)"
+            >
+              {{ deletingIds.has(item.id) ? '删除中…' : '确认删除' }}
+            </button>
+          </div>
+        </div>
       </li>
     </ul>
   </section>
 </template>
+
+<style scoped>
+.ws-memory-delete-confirm {
+  display: grid;
+  gap: 0.48rem;
+  margin-top: 0.55rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--error-border);
+  border-radius: 9px;
+  background: var(--error-soft);
+}
+
+.ws-memory-delete-copy {
+  display: grid;
+  gap: 0.18rem;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
+
+.ws-memory-delete-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+
+.ws-memory-delete-cancel-btn,
+.ws-memory-delete-confirm-btn {
+  min-height: 32px;
+  padding: 0.25rem 0.65rem;
+  font-size: 0.78rem;
+}
+
+.ws-memory-delete-confirm-btn {
+  border: 1px solid var(--error);
+  border-radius: 7px;
+  background: var(--error);
+  color: var(--on-brand);
+}
+
+.ws-memory-delete-confirm-btn:hover:not(:disabled) {
+  background: var(--error-text);
+  border-color: var(--error-text);
+}
+
+@media (max-width: 640px) {
+  .ws-memory-delete-cancel-btn,
+  .ws-memory-delete-confirm-btn {
+    flex: 1 1 6rem;
+    min-height: 38px;
+  }
+}
+</style>

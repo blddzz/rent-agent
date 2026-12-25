@@ -9,12 +9,10 @@ from app.rental_agent.model_config import V2ModelSettings
 ROOT = Path(__file__).resolve().parents[2]
 DOC_FILES = [
     Path("README.md"),
-    Path("AGENTS.md"),
-    Path("docs/agents/supervisor.md"),
-    Path("docs/agents/verification.md"),
-    Path("docs/agents/dialogue-eval.md"),
+    Path("backend/evals/v2_dialogue_offline.md"),
     Path("backend/evals/v2_dialogue_model.md"),
     Path("docs/v2-local-trace.md"),
+    Path("docs/v2-task-commands.md"),
 ]
 
 _FENCE_RE = re.compile(r"(?ms)^[ \t]*([`~]{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
@@ -40,8 +38,30 @@ def test_readme_documents_v1_and_v2_entrypoints() -> None:
         assert (ROOT / rel_path).is_file(), f"缺少入口文件: {rel_path}"
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    for token in ("app.main:app", "app.v2_main:app", "/v2.html"):
+    for token in (
+        "app.main:app",
+        "app.v2_main:app",
+        "/v2.html",
+        "/v1.html",
+        "-LegacyV1",
+    ):
         assert token in readme, f"README.md 缺少入口说明: {token}"
+
+
+@pytest.mark.parametrize(
+    ("page", "entry"), [("index", "/src/v2/main.ts"), ("v1", "/src/main.ts")]
+)
+def test_frontend_entrypoints(page: str, entry: str) -> None:
+    frontend = ROOT / "frontend"
+    html = (frontend / f"{page}.html").read_text(encoding="utf-8")
+    assert re.findall(r'<script type="module" src="([^"]+)"', html) == [entry]
+    assert (frontend / entry.lstrip("/")).is_file()
+
+
+def test_legacy_v2_bookmark_preserves_query_and_fragment() -> None:
+    bookmark = (ROOT / "frontend/v2.html").read_text(encoding="utf-8")
+    assert "location.replace('/' + location.search + location.hash)" in bookmark
+    assert 'href="/"' in bookmark
 
 
 def test_local_trace_env_var_documented() -> None:
@@ -55,9 +75,23 @@ def test_local_trace_env_var_documented() -> None:
         assert env_name in content, f"{rel_path} 缺少 {env_name}"
 
 
+def test_v2_model_settings_documented() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "在线检索会发送问题" in readme
+    assert "确认资料范围后启用" in readme
+    example = (ROOT / "backend/.env.example").read_text(encoding="utf-8")
+    for name in (
+        "RENT_V2_CHAT_ENABLED",
+        "RENT_V2_VECTOR_ENABLED",
+        "RENT_V2_VECTOR_CONSENT",
+    ):
+        assert name in example, f"backend/.env.example 缺少 {name}"
+
+
 def test_v2_dialogue_model_doc_lists_debug_and_trace_dirs() -> None:
     doc = (ROOT / "backend/evals/v2_dialogue_model.md").read_text(encoding="utf-8")
     required = (
+        "--interaction simulated",
         "--local-debug",
         ".scratch/v2-dialogue-debug/",
         ".scratch/v2-local-trace/",

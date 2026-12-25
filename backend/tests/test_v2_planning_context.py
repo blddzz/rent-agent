@@ -326,6 +326,30 @@ def _text(msg: ModelMessage) -> str:
     return "".join(b.text for b in msg.content if isinstance(b, TextBlock))
 
 
+_SEARCH_SCOPE_GUIDANCE_ANCHORS = (
+    "条件明确即查",
+    "仅长期意图不明，先查后问，不写入",
+    "不编造参数",
+    "不把偏好/范围推为记忆",
+    "软偏好不传 keyword 或为此重查",
+    "未传用长期",
+    "续用临时条件须重传",
+    "恢复则省略",
+    "“沿用还是恢复”等歧义影响结果时只问一个关键问题再查",
+    "歧义影响结果时只问一个关键问题再查",
+    "澄清时不捆绑来源",
+    "沿用最近明确来源",
+    "改条件不扩源",
+    "明确双源并查",
+)
+
+
+def _assert_search_scope_guidance(text: str) -> None:
+    """Assert shared outbound filtering, clarification, and source-scope rules."""
+    for anchor in _SEARCH_SCOPE_GUIDANCE_ANCHORS:
+        assert anchor in text, f"missing outbound guidance anchor: {anchor!r}"
+
+
 def _workspace_facts(request: ModelRequest) -> dict[str, Any]:
     marker = "【最新动态工作区】\n"
     matches = [
@@ -412,15 +436,11 @@ def test_model_request_exposes_temporary_override_clarification_and_tool_boundar
         assert req.messages[0].role == "system"
         assert req.messages[0].cache_breakpoint is True
         prefix_text = _text(req.messages[0])
+        _assert_search_scope_guidance(prefix_text)
         for anchor in (
             "不可信上下文数据",
             "【启用技能】按涉及场景启用",
             "stats_scope",
-            "软偏好",
-            "不编造参数",
-            "不把偏好/范围推为记忆",
-            "续用临时条件须重传",
-            "先问一个问题澄清再查",
             "逐项独立识别授权",
             "仅按明确要求分项提请",
             "不将一项意图套到相邻项或来源",
@@ -451,7 +471,7 @@ def test_model_request_exposes_temporary_override_clarification_and_tool_boundar
         assert tool_bytes <= 11266
         assert tool_tokens <= 6666
 
-        # No GLOSSARY _Avoid_ drift in static prompt or tool descriptions.
+        # Keep UI terminology consistent in static prompt or tool descriptions.
         surface_text = prefix_text + "\n" + "\n".join(t.description for t in req.tools)
         for avoided in (
             "找房项目",
@@ -1343,6 +1363,13 @@ def test_s4_02_budget_phrasings_clarification_repass_and_restore_verify_params_s
                 usage=_usage(),
                 provider_model="capture",
             ),
+            # Turn 6: verify dynamic workspace dropped prior 4500 after Turn 5 restore.
+            ModelResponse(
+                content=(TextBlock(text="当前未沿用临时预算，按默认 4000 元筛选。"),),
+                stop_reason="stop",
+                usage=_usage(),
+                provider_model="capture",
+            ),
         ]
     )
     db, kernel, ws_id = _build_kernel_env(
@@ -1397,6 +1424,7 @@ def test_s4_02_budget_phrasings_clarification_repass_and_restore_verify_params_s
             ("b3", "帮我找房"),
             ("b4", "沿用刚才的"),
             ("b5", "按我原来的预算找"),
+            ("b6", "再确认一下现在有没有临时预算"),
         ):
             kernel.submit_message(
                 ws_id, sess.id, client_request_id=cid, history_generation=gen, text=text
@@ -1434,9 +1462,30 @@ def test_s4_02_budget_phrasings_clarification_repass_and_restore_verify_params_s
         assert t2_tools["t2_c"]["items"][0]["classification"] == "qualified"
 
         # Turn 3: ambiguous request sees both long-term 4000 and prior 4500; zero tool calls made.
+        override_key = "上次搜索临时条件（仅供参考）"
+        diff_key = "与当前长期条件不同的字段"
+        expected_4500 = [
+            {
+                "来源": "工作区候选房源",
+                "条件": {"max_monthly_rent_cny": 4500},
+                diff_key: ["max_monthly_rent_cny"],
+            }
+        ]
+        assert override_key not in _workspace_facts(provider.requests[0])
+        assert override_key not in _workspace_facts(provider.requests[1])
+        assert _workspace_facts(provider.requests[2])[override_key] == expected_4500
+        assert _workspace_facts(provider.requests[3])[override_key] == expected_4500
         req_ambig = provider.requests[4]
-        assert _workspace_facts(req_ambig)["长期条件"]["max_monthly_rent_cny"] == 4000
-        assert "先问一个问题澄清再查" in _text(req_ambig.messages[0])
+        ambig_facts = _workspace_facts(req_ambig)
+        assert ambig_facts["长期条件"]["max_monthly_rent_cny"] == 4000
+        assert ambig_facts[override_key] == expected_4500
+        assert "sz_low" not in json.dumps(ambig_facts[override_key], ensure_ascii=False)
+        assert "澄清" not in json.dumps(ambig_facts[override_key], ensure_ascii=False)
+        _assert_search_scope_guidance(_text(req_ambig.messages[0]))
+        assert _workspace_facts(provider.requests[5])[override_key] == expected_4500
+        assert _workspace_facts(provider.requests[7])[override_key] == expected_4500
+        assert _workspace_facts(provider.requests[8])[override_key] == expected_4500
+        assert override_key not in _workspace_facts(provider.requests[9])
         assert len(_tool_results(provider.requests[5])) == len(
             _tool_results(provider.requests[3])
         )
@@ -2113,9 +2162,7 @@ def test_s6_04_and_s6_03_outbound_boundaries_source_dedup_and_saved_markers(
 
         final_req = provider.requests[-1]
         sys_text = _text(final_req.messages[0])
-        assert "沿用最近明确来源" in sys_text
-        assert "单改预算不扩源" in sys_text
-        assert "明确双源" in sys_text
+        _assert_search_scope_guidance(sys_text)
         assert "换批去重耗尽" in sys_text
         assert "比较默认覆盖相关全部合格项" in sys_text
         assert "不把未测平台算进排名" in sys_text
@@ -2317,7 +2364,7 @@ def test_search_keyword_contract_and_real_results(
         keyword_description = search_tool["parameters"]["properties"]["keyword"][
             "description"
         ]
-        assert "软偏好" in instructions and "不传 keyword" in instructions
+        _assert_search_scope_guidance(instructions)
         assert "明确" in keyword_description and "文本" in keyword_description
         assert "地铁" in keyword_description and "商圈" in keyword_description
         assert text in json.dumps(wire["input"], ensure_ascii=False)
@@ -2444,8 +2491,20 @@ def test_budget_clarification_preserves_scope_and_page_evidence(tmp_path: Path) 
         requests = provider.requests
         assert len(requests) == 13
         instructions = str(_wire(requests[4])["instructions"])
-        assert "只问有歧义的预算" in instructions
-        assert "不沿用更早双源" in instructions
+        _assert_search_scope_guidance(instructions)
+        ambig_facts = _workspace_facts(requests[4])
+        assert ambig_facts["长期条件"]["max_monthly_rent_cny"] == 4000
+        assert ambig_facts["上次搜索临时条件（仅供参考）"] == [
+            {
+                "来源": "工作区候选房源",
+                "条件": {"max_monthly_rent_cny": 4500},
+                "与当前长期条件不同的字段": ["max_monthly_rent_cny"],
+            }
+        ]
+        assert "澄清" not in json.dumps(
+            ambig_facts["上次搜索临时条件（仅供参考）"], ensure_ascii=False
+        )
+        assert "上次搜索临时条件（仅供参考）" not in _workspace_facts(requests[9])
         assert len(_tool_results(requests[4])) == len(_tool_results(requests[3]))
         assert [q.max_monthly_rent_cny for q in platform.queries] == [5000, 4000, 5000]
         results = {
@@ -2485,5 +2544,297 @@ def test_budget_clarification_preserves_scope_and_page_evidence(tmp_path: Path) 
             ]
             cur.execute("SELECT COUNT(*) AS n FROM viewing_appointments")
             assert cur.fetchall()[0]["n"] == 0
+    finally:
+        kernel.shutdown()
+
+
+def test_deambiguated_temp_dual_soft_pref_and_explicit_long_term_workspace_only(
+    tmp_path: Path,
+) -> None:
+    """Contrast outbound wire constraints and DB state for two de-ambiguated intents.
+
+    Scripted provider calls verify outbound prompt/tool contracts and DB persistence;
+    they do not by themselves prove live model tool-selection behavior.
+    """
+    platform = _ChangingSuzhouPlatform()
+    provider = _CapturingScriptedProvider(
+        [
+            _planned(
+                _search("d1_ws", "workspace", max_monthly_rent_cny=5000),
+                _search(
+                    "d1_pf", "platform", providers=["beike"], max_monthly_rent_cny=5000
+                ),
+            ),
+            _planned(
+                TextBlock(
+                    text="已先按 5000 元查工作区与贝壳（安静偏好待核实）；是否将 5000 元设为长期默认？"
+                )
+            ),
+            _planned(
+                ToolCallBlock(
+                    id="d2_pref",
+                    name=UPDATE,
+                    arguments={"max_monthly_rent_cny": 4500},
+                ),
+                _search("d2_ws", "workspace"),
+            ),
+            _planned(
+                TextBlock(text="已将长期月租上限设为 4500 元，并仅查工作区房源。")
+            ),
+        ]
+    )
+    db, kernel, ws_id = _build_kernel_env(
+        tmp_path, provider, long_term_budget=4000, platform_search=platform
+    )
+    try:
+        _seed_workspace_listing(
+            db,
+            ws_id,
+            listing_id="sz_fit",
+            title="园区星海小居",
+            monthly_rent_cny=4300,
+            min_lease_months=12,
+            address="工业园区星海街2号",
+        )
+        sess = kernel.create_session(ws_id, "两案去歧义对照")
+
+        # Contrast 1: unclear long-term intent + soft preference + explicit dual-source -> search first, no write
+        kernel.submit_message(
+            ws_id,
+            sess.id,
+            client_request_id="da_1",
+            history_generation=0,
+            text="预算改成 5000，优先安静，同时查工作区和贝壳房源",
+        )
+        v1 = _wait_settled(kernel, ws_id, sess.id)
+        assert v1.active_task is None and v1.pending_approval is None
+        wire0 = _wire(provider.requests[0])
+        _assert_search_scope_guidance(str(wire0["instructions"]))
+        assert "预算改成 5000，优先安静，同时查工作区和贝壳房源" in json.dumps(
+            wire0["input"], ensure_ascii=False
+        )
+        t1_tools = {
+            b.tool_call_id: json.loads(b.content)
+            for b in _tool_results(provider.requests[1])
+        }
+        assert [m["id"] for m in t1_tools["d1_ws"]["matches"]] == ["sz_fit"]
+        assert (
+            t1_tools["d1_ws"]["applied_criteria"]["effective"]["max_monthly_rent_cny"]
+            == 5000
+        )
+        assert t1_tools["d1_ws"]["applied_criteria"]["effective"]["keyword"] is None
+        assert [m["id"] for m in t1_tools["d1_pf"]["matches"]] == ["sz_dushuhu_01"]
+        assert (
+            t1_tools["d1_pf"]["applied_criteria"]["effective"]["max_monthly_rent_cny"]
+            == 5000
+        )
+        assert [q.keyword for q in platform.queries] == [None]
+        with use_database_settings(db, reject_v1=True):
+            ws_mid = next(w for w in workspaces.list_workspaces() if w.id == ws_id)
+            assert ws_mid.max_monthly_rent_cny == 4000
+            assert [m.content for m in memories.list_memories(ws_id)] == ["禁止隔断间"]
+
+        # Contrast 2: explicit permanent budget + one-time workspace-only search -> no field spill or source expansion
+        turn2_text = "把默认月租上限改为4500元，批准后这次只查工作区"
+        kernel.submit_message(
+            ws_id,
+            sess.id,
+            client_request_id="da_2",
+            history_generation=v1.history_generation,
+            text=turn2_text,
+        )
+        v2_pending = _wait_settled(kernel, ws_id, sess.id)
+        wire2 = _wire(provider.requests[2])
+        _assert_search_scope_guidance(str(wire2["instructions"]))
+        assert turn2_text in json.dumps(wire2["input"], ensure_ascii=False)
+        assert v2_pending.pending_approval is not None
+        assert v2_pending.pending_approval.tool_name == UPDATE
+        assert v2_pending.pending_approval.preview == {
+            "before": {"max_monthly_rent_cny": 4000},
+            "after": {"max_monthly_rent_cny": 4500},
+        }
+        v2_done = _decide(
+            kernel,
+            ws_id,
+            sess.id,
+            v2_pending,
+            client_request_id="da_2_ok",
+            decision="approve",
+        )
+        assert v2_done.active_task is None and v2_done.pending_approval is None
+        assert [c.tool_name for c in v2_done.approval_history] == [UPDATE]
+        assert len(provider.requests) == 4
+        assert len(platform.queries) == 1
+        d2_ws = json.loads(
+            next(
+                b.content
+                for b in _tool_results(provider.requests[-1])
+                if b.tool_call_id == "d2_ws"
+            )
+        )
+        assert d2_ws["scope"] == "workspace"
+        assert d2_ws["applied_criteria"]["effective"]["max_monthly_rent_cny"] == 4500
+        with use_database_settings(db, reject_v1=True):
+            ws_end = next(w for w in workspaces.list_workspaces() if w.id == ws_id)
+            assert ws_end.max_monthly_rent_cny == 4500
+            assert ws_end.lease_months == 12
+            assert ws_end.preferences_text == ""
+            assert [m.content for m in memories.list_memories(ws_id)] == ["禁止隔断间"]
+    finally:
+        kernel.shutdown()
+
+
+@pytest.mark.parametrize(
+    (
+        "field_name",
+        "temp_prompt",
+        "ambig_prompt",
+        "clarify_prompt",
+        "question_text",
+        "temp_args",
+        "expected_ids",
+    ),
+    [
+        (
+            "max_monthly_rent_cny",
+            "这次只看工作区，临时按4500找",
+            "继续按刚才范围找房",
+            "沿用4500",
+            "预算沿用刚才的 4500 元还是恢复工作区默认的 4000 元？",
+            {"max_monthly_rent_cny": 4500},
+            ["sz_short", "sz_long_fit", "sz_long"],
+        ),
+        (
+            "lease_months",
+            "这次只看工作区，按6个月短租找",
+            "继续按刚才范围找房",
+            "沿用6个月",
+            "租期继续按刚才临时的 6 个月还是恢复工作区默认的 12 个月？",
+            {"lease_months": 6},
+            ["sz_short"],
+        ),
+    ],
+    ids=["budget_ambiguity", "non_budget_lease_ambiguity"],
+)
+def test_non_budget_and_budget_clarification_preserve_recent_source_without_fallback(
+    tmp_path: Path,
+    field_name: str,
+    temp_prompt: str,
+    ambig_prompt: str,
+    clarify_prompt: str,
+    question_text: str,
+    temp_args: dict[str, int],
+    expected_ids: list[str],
+) -> None:
+    """Contrast outbound wire instructions & source continuity across budget and non-budget clarifications.
+
+    Scripted provider calls test outbound constraints, tool scoping, and DB state;
+    live model adherence is evaluated separately.
+    """
+    platform = _ChangingSuzhouPlatform()
+    provider = _CapturingScriptedProvider(
+        [
+            _planned(
+                _search("e1_ws", "workspace", max_monthly_rent_cny=5000),
+                _search(
+                    "e1_pf", "platform", providers=["beike"], max_monthly_rent_cny=5000
+                ),
+            ),
+            _planned(TextBlock(text="已查工作区与贝壳。")),
+            _planned(_search("e2_ws", "workspace", **temp_args)),
+            _planned(TextBlock(text="已按临时条件仅查工作区。")),
+            _planned(TextBlock(text=question_text)),
+            _planned(_search("e4_ws", "workspace", **temp_args)),
+            _planned(TextBlock(text="已按明确条件继续仅查工作区。")),
+        ]
+    )
+    db, kernel, ws_id = _build_kernel_env(
+        tmp_path, provider, long_term_budget=4000, platform_search=platform
+    )
+    try:
+        _seed_workspace_listing(
+            db,
+            ws_id,
+            listing_id="sz_short",
+            title="园区短租小居",
+            monthly_rent_cny=3900,
+            min_lease_months=6,
+            address="工业园区星湖街1号",
+        )
+        _seed_workspace_listing(
+            db,
+            ws_id,
+            listing_id="sz_long_fit",
+            title="园区平价长租一居",
+            monthly_rent_cny=3950,
+            min_lease_months=12,
+            address="工业园区星海街1号",
+        )
+        _seed_workspace_listing(
+            db,
+            ws_id,
+            listing_id="sz_long",
+            title="园区长租一居",
+            monthly_rent_cny=4300,
+            min_lease_months=12,
+            address="工业园区星海街2号",
+        )
+        sess = kernel.create_session(ws_id, "非预算与预算澄清对照")
+        gen = 0
+        for cid, msg_text in (
+            ("nb_1", "预算5000，工作区和贝壳都查"),
+            ("nb_2", temp_prompt),
+            ("nb_3", ambig_prompt),
+            ("nb_4", clarify_prompt),
+        ):
+            kernel.submit_message(
+                ws_id,
+                sess.id,
+                client_request_id=cid,
+                history_generation=gen,
+                text=msg_text,
+            )
+            settled = _wait_settled(kernel, ws_id, sess.id)
+            assert settled.active_task is None and settled.pending_approval is None
+            gen = settled.history_generation
+
+        ambig_wire = _wire(provider.requests[4])
+        _assert_search_scope_guidance(str(ambig_wire["instructions"]))
+        ambig_facts = _workspace_facts(provider.requests[4])
+        assert ambig_facts["上次搜索临时条件（仅供参考）"] == [
+            {
+                "来源": "工作区候选房源",
+                "条件": temp_args,
+                "与当前长期条件不同的字段": [field_name],
+            }
+        ]
+
+        # Ambiguous turn runs zero searches; follow-up stays on recent workspace without falling back to dual-source.
+        assert len(_tool_results(provider.requests[4])) == len(
+            _tool_results(provider.requests[3])
+        )
+        assert len(platform.queries) == 1
+        final_ws = json.loads(
+            next(
+                b.content
+                for b in _tool_results(provider.requests[-1])
+                if b.tool_call_id == "e4_ws"
+            )
+        )
+        assert final_ws["scope"] == "workspace"
+        assert (
+            final_ws["applied_criteria"]["effective"][field_name]
+            == temp_args[field_name]
+        )
+        assert [m["id"] for m in final_ws["matches"]] == expected_ids
+        if field_name == "lease_months":
+            excluded = {
+                e["id"]: e["exclusion_reasons"][0]["code"] for e in final_ws["excluded"]
+            }
+            assert excluded["sz_long_fit"] == "lease_too_short"
+        with use_database_settings(db, reject_v1=True):
+            ws_now = next(w for w in workspaces.list_workspaces() if w.id == ws_id)
+            assert ws_now.max_monthly_rent_cny == 4000
+            assert ws_now.lease_months == 12
     finally:
         kernel.shutdown()

@@ -309,6 +309,27 @@ def read_listings(
     return listings
 
 
+def read_external_sources(
+    cursor: TransactionCursor,
+    *,
+    workspace_id: str,
+) -> list[ExternalSource]:
+    """Read validated external source metadata for one workspace without full listing rows."""
+    cursor.execute(
+        """
+        SELECT e.metadata_json
+        FROM listings AS l
+        JOIN listing_external_sources AS e ON e.listing_id = l.id
+        WHERE l.workspace_id = %s
+        """,
+        (workspace_id,),
+    )
+    return [
+        ExternalSource.model_validate_json(row["metadata_json"])
+        for row in cursor.fetchall()
+    ]
+
+
 def search_listings(
     filters: ListingFilters, *, workspace_id: str = DEFAULT_WORKSPACE
 ) -> ListingSearchResult:

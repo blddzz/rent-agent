@@ -56,3 +56,53 @@ export interface SafeEvaluationResult {
   skippedInvalidCount: number
   invalidPayload: boolean
 }
+
+export interface SafeModelSettingsStatus {
+  chatEnabled: boolean | null
+  vectorEnabled: boolean
+  rerankEnabled: boolean
+  restartRequired: boolean
+}
+
+export type ModelSettingsKind = 'chat' | 'vector'
+
+export interface ChatSettingsDraft {
+  provider: ModelProviderKind
+  url: string
+  model: string
+  apiKey: string
+}
+
+export interface VectorSettingsDraft {
+  url: string
+  model: string
+  apiKey: string
+  consent: boolean
+  rerankUrl: string
+  rerankModel: string
+}
+
+export type ChatSettingsPayload =
+  | { enabled: false }
+  | {
+      enabled: true
+      provider: ModelProviderKind
+      url: string
+      model: string
+      api_key: string
+    }
+
+export type VectorSettingsPayload =
+  | { enabled: false }
+  | {
+      enabled: true
+      url: string
+      model: string
+      api_key: string
+      consent: true
+      rerank_url?: string
+      rerank_model?: string
+    }
+
+export type SettingsValidationResult<T> =
+  { ok: true; payload: T } | { ok: false; error: string }

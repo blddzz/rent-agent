@@ -55,6 +55,7 @@ export interface V2KnowledgePanelState {
   queryModeRunning: KnowledgeQueryMode | null
   queryError: string
   lastMode: KnowledgeQueryMode | null
+  resultEngine: V2KnowledgeStatus['rag_engine'] | null
   retrieval: KnowledgeRetrievalResult | null
   answer: KnowledgeQueryResult | null
   answerAssessment: KnowledgeAnswerAssessment | null
@@ -115,6 +116,7 @@ export function createEmptyKnowledgeState(): V2KnowledgePanelState {
     queryModeRunning: null,
     queryError: '',
     lastMode: null,
+    resultEngine: null,
     retrieval: null,
     answer: null,
     answerAssessment: null,
@@ -614,6 +616,7 @@ export function createV2KnowledgeController(
       queryError: '',
     })
     try {
+      const resultEngine = state.status?.rag_engine ?? null
       const result = await searchKnowledge(wsId, validated.payload, ac.signal)
       if (!isSameWorkspace(wsId, wsEpoch) || myEpoch !== queryEpoch) {
         return false
@@ -623,6 +626,7 @@ export function createV2KnowledgeController(
         queryModeRunning: null,
         queryError: '',
         lastMode: 'search',
+        resultEngine,
         retrieval: result,
         answer: null,
         answerAssessment: null,
@@ -644,7 +648,7 @@ export function createV2KnowledgeController(
       update({
         queryLoading: false,
         queryModeRunning: null,
-        queryError: errorMessage(cause, '本地检索失败，请稍后重试。'),
+        queryError: errorMessage(cause, '检索失败，请稍后重试。'),
       })
       return false
     } finally {
@@ -682,6 +686,7 @@ export function createV2KnowledgeController(
       queryError: '',
     })
     try {
+      const resultEngine = state.status?.rag_engine ?? null
       const result = await answerKnowledge(wsId, validated.payload, ac.signal)
       if (!isSameWorkspace(wsId, wsEpoch) || myEpoch !== queryEpoch) {
         return false
@@ -692,6 +697,7 @@ export function createV2KnowledgeController(
         queryModeRunning: null,
         queryError: '',
         lastMode: 'answer',
+        resultEngine,
         retrieval: null,
         answer: result,
         answerAssessment: assessment,
@@ -715,7 +721,7 @@ export function createV2KnowledgeController(
         queryModeRunning: null,
         queryError: errorMessage(
           cause,
-          '综合回答生成失败，可改用“检索证据”核对本地资料。',
+          '综合回答生成失败，可改用“检索证据”核对证据片段。',
         ),
       })
       return false

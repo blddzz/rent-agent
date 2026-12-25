@@ -332,6 +332,11 @@ async def test_http_sse_search_continuation_keeps_source_args_and_hides_structur
         event_bus=SessionEventBus(max_buffer_size=512, max_subscriber_queue_size=512),
     )
 
+    paths = app.openapi()["paths"]
+    assert "/api/listings/search" in paths
+    assert "/api/listings/compare" not in paths
+    assert "/api/listings/{listing_id}" not in paths
+
     with _run_server(app) as base:
         async with httpx.AsyncClient(timeout=10.0) as client:
             created = await client.post(

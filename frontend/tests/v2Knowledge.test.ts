@@ -23,6 +23,8 @@ import { createV2KnowledgeController } from '../src/v2/knowledge/controller'
 import {
   assessKnowledgeAnswer,
   formatEvidenceDateLabel,
+  formatRagEngineStatusLabel,
+  formatRetrievalBackendNotice,
   formatRetrievalMeta,
   isHighlightedDocumentChunk,
   isQueryResultStale,
@@ -538,6 +540,107 @@ describe('v2/knowledge/evidence verification and display', () => {
       }),
       ['混合检索', '本地向量', '未重排序'],
     )
+    assert.deepEqual(
+      formatRetrievalMeta({
+        retrieval_mode: 'hybrid',
+        embedding_backend: 'siliconflow',
+        reranked: true,
+        configured_provider: 'siliconflow',
+      }),
+      ['混合检索', '在线向量', '已重排序'],
+    )
+    assert.deepEqual(
+      formatRetrievalMeta({
+        retrieval_mode: 'hybrid',
+        embedding_backend: 'mixed',
+        reranked: false,
+      }),
+      ['混合检索', '混用向量（本地/在线）', '未重排序'],
+    )
+    assert.deepEqual(
+      formatRetrievalMeta({
+        retrieval_mode: 'hybrid',
+        embedding_backend: 'mixed',
+        reranked: true,
+        configured_provider: 'siliconflow',
+      }),
+      ['混合检索', '混用向量（本地/在线，部分降级）', '已重排序'],
+    )
+    assert.deepEqual(
+      formatRetrievalMeta({
+        retrieval_mode: 'vector',
+        embedding_backend: 'local',
+        reranked: false,
+        configured_provider: 'siliconflow',
+      }),
+      ['向量检索', '本地向量（已降级）', '未重排序'],
+    )
+    assert.deepEqual(
+      formatRetrievalMeta({
+        retrieval_mode: 'hybrid',
+        embedding_backend: 'local',
+        reranked: false,
+        configured_provider: 'auto',
+        fallback_reason: 'cooldown',
+      }),
+      ['混合检索', '本地向量（已降级）', '未重排序'],
+    )
+    assert.deepEqual(
+      formatRetrievalMeta({
+        retrieval_mode: 'hybrid',
+        embedding_backend: null,
+        reranked: false,
+      }),
+      ['混合检索', '向量方式未知', '未重排序'],
+    )
+    assert.deepEqual(
+      formatRetrievalMeta({
+        retrieval_mode: 'hybrid',
+        embedding_backend: 'unexpected_vendor',
+        reranked: false,
+      }),
+      ['混合检索', '向量方式未知', '未重排序'],
+    )
+
+    const onlineStatus = formatRagEngineStatusLabel({
+      configured_provider: 'siliconflow',
+      active_backend: 'siliconflow',
+      rerank_enabled: true,
+      cooldown_active: false,
+      fallback_reason: null,
+    })
+    assert.equal(onlineStatus.label, '在线向量（含重排序）')
+    assert.equal(onlineStatus.tone, 'accent')
+    assert.ok(!onlineStatus.label.includes('SiliconFlow'))
+
+    const degradedStatus = formatRagEngineStatusLabel({
+      configured_provider: 'siliconflow',
+      active_backend: 'local',
+      rerank_enabled: false,
+      cooldown_active: true,
+      fallback_reason: 'cooldown',
+    })
+    assert.equal(degradedStatus.label, '本地向量（已降级）')
+    assert.equal(degradedStatus.tone, 'warning')
+    assert.match(degradedStatus.note, /不能保证|不代表/)
+
+    const unknownStatus = formatRagEngineStatusLabel({
+      configured_provider: 'mystery',
+      active_backend: 'mystery',
+      rerank_enabled: false,
+      cooldown_active: false,
+      fallback_reason: null,
+    })
+    assert.equal(unknownStatus.label, '检索方式未知')
+    assert.equal(
+      formatRetrievalBackendNotice('local', 'siliconflow', null),
+      '本次结果已降级为本地向量检索；回退只能说明本次结果如何得到，不能保证服务商未收到先前请求。',
+    )
+    assert.match(formatRetrievalBackendNotice('mixed', 'auto', null), /混用/)
+    assert.equal(
+      formatRetrievalBackendNotice('local', 'local', 'configured_local'),
+      '',
+    )
     assert.equal(
       isHighlightedDocumentChunk(
         { section_label: '第三条 押金' },
@@ -766,6 +869,39 @@ describe('v2/knowledge/controller lifecycle and isolation', () => {
     assert.equal(ctrl.state.retrieval, null)
   })
 
+  it('keeps the retrieval context of a previous result when settings refresh', async () => {
+    const status = makeStatus({ model_configured: true })
+    status.rag_engine.configured_provider = 'siliconflow'
+    status.rag_engine.fallback_reason = 'cooldown'
+    globalThis.fetch = (async (input) => {
+      switch (String(input)) {
+        case '/api/v2/knowledge/status':
+          return jsonResponse(status)
+        case '/api/workspaces/ws_a/documents':
+          return jsonResponse([])
+        case '/api/workspaces/ws_a/knowledge/search':
+          return jsonResponse(makeRetrieval({ synthesis_available: true }))
+        case '/api/workspaces/ws_a/knowledge/answer':
+          return jsonResponse(makeAnswer())
+        default:
+          throw new Error('Unexpected request')
+      }
+    }) as typeof fetch
+    const ctrl = createV2KnowledgeController()
+    await ctrl.bindWorkspace('ws_a')
+    ctrl.setQueryDraft({ question: '退租违约金' })
+    assert.equal(await ctrl.runSearch(), true)
+    status.rag_engine.configured_provider = 'local'
+    status.rag_engine.fallback_reason = 'configured_local'
+    assert.equal(await ctrl.loadStatus(), true)
+    assert.equal(ctrl.state.status?.rag_engine.configured_provider, 'local')
+    assert.equal(ctrl.state.resultEngine?.fallback_reason, 'cooldown')
+    assert.equal(await ctrl.runAnswer(), true)
+    assert.equal(ctrl.state.resultEngine?.fallback_reason, 'configured_local')
+    ctrl.unbind()
+    assert.equal(ctrl.state.resultEngine, null)
+  })
+
   it('handles explicit answer returning model_not_configured and insufficient evidence honestly', async () => {
     let callCount = 0
     globalThis.fetch = (async (input) => {
@@ -986,5 +1122,7 @@ describe('v2/knowledge/V2KnowledgePanel.vue SSR & boundaries', () => {
     assert.match(html, /工作区文档/)
     assert.match(html, /检索证据/)
     assert.match(html, /综合回答/)
+    assert.ok(!source.includes('仅本地检索'))
+    assert.ok(!source.includes('SiliconFlow'))
   })
 })

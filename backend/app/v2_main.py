@@ -1,4 +1,4 @@
-"""Standalone V2 test application (separate from formal V1 app.main)."""
+"""Default rent-agent service. The legacy V1 service remains in app.main."""
 
 import asyncio
 import logging
@@ -38,8 +38,10 @@ from app.api.errors import translate_database_errors, translate_workspace_errors
 from app.api.v2_candidates import create_candidate_router
 from app.api.v2_knowledge import create_v2_knowledge_routers
 from app.api.v2_model import create_v2_model_router
+from app.api.v2_model_settings import create_v2_model_settings_router
 from app.api.v2_sessions import create_v2_sessions_router
 from app.db import (
+    BACKEND_DIR,
     DatabaseSettings,
     LegacyDatabaseError,
     assert_not_v1_sqlite,
@@ -76,6 +78,7 @@ from app.rental_agent.model_config import (
     build_v2_model_config_view,
     build_v2_model_provider,
 )
+from app.rental_agent.model_preferences import ModelPreferencesStore
 from app.rental_agent.search import PlatformSearchPort
 from app.rental_agent.tool_setup import (
     build_v2_context_policy,
@@ -239,12 +242,161 @@ class InstanceShuttingDownError(RuntimeError):
 _UNSET = _UnsetType()
 
 
+class _EmbeddingClientSlot:
+    """Thread-safe active embedding client holder with leaf locking (store._lock -> slot._lock)."""
+
+    def __init__(
+        self,
+        store: ModelPreferencesStore,
+        *,
+        initial: EmbeddingClient | None = None,
+    ) -> None:
+        self._store = store
+        self._initial = initial
+        self._lock = Lock()
+        self._client: EmbeddingClient | None = initial
+
+    def get(self) -> EmbeddingClient:
+        with self._lock:
+            if self._client is not None:
+                return self._client
+        # Read store outside self._lock so store callbacks never invert lock ordering.
+        built = self._store.build_embedding_client().with_endpoint_space()
+        with self._lock:
+            if self._client is None:
+                self._client = built
+            return self._client
+
+    def replace(self, client: EmbeddingClient) -> None:
+        prepared = client.with_endpoint_space()
+        with self._lock:
+            self._client = prepared
+
+    def reset(self) -> None:
+        with self._lock:
+            self._client = self._initial
+
+
+def _reset_lifespan_state(state: dict) -> None:
+    for key in (
+        "instance_lease",
+        "boot_id",
+        "recovery_report",
+        "startup_chat_settings",
+        "model_bundle",
+        "model_settings",
+        "knowledge_service",
+    ):
+        state.pop(key, None)
+    state["events_shutdown_event"] = None
+    state["events_loop"] = None
+    state["kernel_stopper"] = None
+    state["kernel_shutdown_started"] = False
+    state["kernel_shutdown_error"] = None
+    state["lifespan_token"] = None
+    state["lifespan_active"] = False
+    state["shutting_down"] = False
+    state["lease_lost"] = False
+
+
+async def _latch_startup_preferences(
+    *,
+    model_preferences: ModelPreferencesStore,
+    model_provider: ModelProvider | None | _UnsetType,
+    model_settings: V2ModelSettings | None,
+    embedding_slot: _EmbeddingClientSlot | None,
+    drain_cond: Condition,
+    state: dict,
+) -> None:
+    # Latch chat settings at startup so a first-request PUT never switches
+    # the active model before restart; initialize vector slot before yield.
+    if isinstance(model_provider, _UnsetType):
+        base_chat = model_settings if model_settings is not None else V2ModelSettings()
+        latched_chat = await run_in_threadpool(
+            model_preferences.apply_chat_settings, base_chat
+        )
+        with drain_cond:
+            state["startup_chat_settings"] = latched_chat
+    if embedding_slot is not None:
+        await run_in_threadpool(embedding_slot.get)
+
+
+def _resolve_v2_model_bundle(
+    *,
+    model_provider: ModelProvider | None | _UnsetType,
+    model_settings: V2ModelSettings | None,
+    model_preferences: ModelPreferencesStore | None,
+    startup_chat_settings: V2ModelSettings | None,
+    budget: ModelBudgetConfig | None,
+    active_db: DatabaseSettings,
+    chroma_path: FilePath,
+    evaluation_results_dir: FilePath | None,
+) -> tuple[ModelProvider | None, V2ModelSettings | None, ModelBudgetConfig, str]:
+    # Distinguish omitted (production assembly) from explicit None / explicit provider
+    # so offline tests never accidentally read local env vars or .env files.
+    if model_provider is None:
+        active_settings = model_settings
+        active_budget = (
+            budget
+            if budget is not None
+            else (
+                active_settings.to_budget_config()
+                if active_settings is not None
+                else ModelBudgetConfig()
+            )
+        )
+        hint = build_v2_model_config_hint(active_settings)
+        return None, active_settings, active_budget, hint
+
+    if not isinstance(model_provider, _UnsetType):
+        active_settings = model_settings
+        active_budget = (
+            budget
+            if budget is not None
+            else (
+                active_settings.to_budget_config()
+                if active_settings is not None
+                else ModelBudgetConfig()
+            )
+        )
+        return (
+            model_provider,
+            active_settings,
+            active_budget,
+            RENTAL_MODEL_CONFIG_HINT,
+        )
+
+    if model_preferences is not None:
+        active_settings = (
+            startup_chat_settings
+            if startup_chat_settings is not None
+            else model_preferences.apply_chat_settings(
+                model_settings if model_settings is not None else V2ModelSettings()
+            )
+        )
+        hint = RENTAL_MODEL_CONFIG_HINT
+    else:
+        active_settings = (
+            model_settings if model_settings is not None else V2ModelSettings()
+        )
+        hint = build_v2_model_config_hint(active_settings)
+    active_budget = budget if budget is not None else active_settings.to_budget_config()
+    protected: tuple[FilePath, ...] = (chroma_path,)
+    if active_db.backend == "sqlite":
+        protected = (sqlite_database_path(active_db), *protected)
+    if evaluation_results_dir is not None:
+        protected = (*protected, evaluation_results_dir)
+    provider = build_v2_model_provider(active_settings, protected_paths=protected)
+    return provider, active_settings, active_budget, hint
+
+
 def create_v2_app(
     *,
     db_settings: V2DatabaseSettings | None = None,
     vector_settings: V2VectorSettings | None = None,
     model_provider: ModelProvider | None | _UnsetType = _UNSET,
     model_settings: V2ModelSettings | None = None,
+    model_preferences: ModelPreferencesStore | None = None,
     platform_search: PlatformSearchPort | None = None,
     candidate_service: CandidateFactsService | None = None,
     embedding_client: EmbeddingClient | None = None,
@@ -277,6 +429,11 @@ def create_v2_app(
     drain_cond = Condition(kernel_lock)
     candidate_lock = Lock()
     app_event_bus = event_bus or SessionEventBus()
+    embedding_slot = (
+        _EmbeddingClientSlot(model_preferences, initial=embedding_client)
+        if model_preferences is not None
+        else None
+    )
 
     def _active_v2_db() -> V2DatabaseSettings:
         return db_settings if db_settings is not None else get_v2_database_settings()
@@ -307,71 +464,41 @@ def create_v2_app(
 
     def _active_allow_online_embeddings(
         resolved_provider: ModelProvider | None,
-    ) -> bool:
+    ) -> bool | None:
+        if model_preferences is not None:
+            return False if allow_online_embeddings is False else None
         if allow_online_embeddings is not None:
             return allow_online_embeddings
-        return isinstance(model_provider, _UnsetType) and resolved_provider is not None
-
-    def _resolve_model_bundle() -> tuple[
-        ModelProvider | None, V2ModelSettings | None, ModelBudgetConfig, str
-    ]:
-        # Distinguish omitted (production assembly) from explicit None / explicit provider
-        # so offline tests never accidentally read local env vars or .env files.
-        if model_provider is None:
-            active_settings = model_settings
-            active_budget = (
-                budget
-                if budget is not None
-                else (
-                    active_settings.to_budget_config()
-                    if active_settings is not None
-                    else ModelBudgetConfig()
-                )
-            )
-            hint = build_v2_model_config_hint(active_settings)
-            return None, active_settings, active_budget, hint
-
-        if not isinstance(model_provider, _UnsetType):
-            active_settings = model_settings
-            active_budget = (
-                budget
-                if budget is not None
-                else (
-                    active_settings.to_budget_config()
-                    if active_settings is not None
-                    else ModelBudgetConfig()
-                )
-            )
-            return (
-                model_provider,
-                active_settings,
-                active_budget,
-                RENTAL_MODEL_CONFIG_HINT,
-            )
-
-        active_settings = (
-            model_settings if model_settings is not None else V2ModelSettings()
+        # Configuring chat alone never opts into legacy global RAG env settings;
+        # only an explicitly injected embedding_client remains enabled by default.
+        return (
+            isinstance(model_provider, _UnsetType)
+            and resolved_provider is not None
+            and embedding_client is not None
         )
-        active_budget = (
-            budget if budget is not None else active_settings.to_budget_config()
-        )
-        active_db = _active_db()
-        protected: tuple[FilePath, ...] = (_active_chroma(),)
-        if active_db.backend == "sqlite":
-            protected = (sqlite_database_path(active_db), *protected)
-        if evaluation_results_dir is not None:
-            protected = (*protected, evaluation_results_dir)
-        provider = build_v2_model_provider(active_settings, protected_paths=protected)
-        hint = build_v2_model_config_hint(active_settings)
-        return provider, active_settings, active_budget, hint
 
     def _get_model_bundle_unlocked() -> tuple[
         ModelProvider | None, V2ModelSettings | None, ModelBudgetConfig, str
     ]:
         if "model_bundle" not in state:
-            bundle = _resolve_model_bundle()
+            bundle = _resolve_v2_model_bundle(
+                model_provider=model_provider,
+                model_settings=model_settings,
+                model_preferences=model_preferences,
+                startup_chat_settings=state.get("startup_chat_settings"),
+                budget=budget,
+                active_db=_active_db(),
+                chroma_path=_active_chroma(),
+                evaluation_results_dir=evaluation_results_dir,
+            )
             state["model_bundle"] = bundle
             state["model_settings"] = bundle[1]
+            if (
+                model_preferences is not None
+                and isinstance(model_provider, _UnsetType)
+                and "startup_chat_settings" not in state
+            ):
+                state["startup_chat_settings"] = bundle[1]
         return state["model_bundle"]
 
     def _get_knowledge_service_unlocked() -> V2KnowledgeService:
@@ -383,7 +510,12 @@ def create_v2_app(
             service = V2KnowledgeService(
                 vector_settings=active_vec,
                 chroma_path=chroma_path,
-                embedding_client=embedding_client,
+                embedding_client=None
+                if embedding_slot is not None
+                else embedding_client,
+                embedding_client_provider=(
+                    embedding_slot.get if embedding_slot is not None else None
+                ),
                 model_provider=resolved_provider,
                 allow_online_embeddings=_active_allow_online_embeddings(
                     resolved_provider
@@ -593,6 +725,15 @@ def create_v2_app(
                     )
                 if lease.lost:
                     raise InstanceLeaseLostError(target=lease.target)
+            if model_preferences is not None:
+                await _latch_startup_preferences(
+                    model_preferences=model_preferences,
+                    model_provider=model_provider,
+                    model_settings=model_settings,
+                    embedding_slot=embedding_slot,
+                    drain_cond=drain_cond,
+                    state=state,
+                )
             with drain_cond:
                 if state.get("lease_lost") or lease.lost:
                     raise InstanceLeaseLostError(target=lease.target)
@@ -604,18 +745,9 @@ def create_v2_app(
             if lease is not None:
                 await run_in_threadpool(lease.release)
             with drain_cond:
-                state.pop("instance_lease", None)
-                state.pop("boot_id", None)
-                state.pop("recovery_report", None)
-                state["events_shutdown_event"] = None
-                state["events_loop"] = None
-                state["kernel_stopper"] = None
-                state["kernel_shutdown_started"] = False
-                state["kernel_shutdown_error"] = None
-                state["lifespan_token"] = None
-                state["lifespan_active"] = False
-                state["shutting_down"] = False
-                state["lease_lost"] = False
+                _reset_lifespan_state(state)
+            if embedding_slot is not None:
+                embedding_slot.reset()
             raise
         try:
             yield
@@ -659,20 +791,13 @@ def create_v2_app(
                             if shutdown_error is None:
                                 shutdown_error = error
                         finally:
+                            reset_embedding_slot = False
                             with drain_cond:
                                 if state.get("lifespan_token") is token:
-                                    state.pop("instance_lease", None)
-                                    state.pop("boot_id", None)
-                                    state.pop("recovery_report", None)
-                                    state["events_shutdown_event"] = None
-                                    state["events_loop"] = None
-                                    state["kernel_stopper"] = None
-                                    state["kernel_shutdown_started"] = False
-                                    state["kernel_shutdown_error"] = None
-                                    state["lifespan_token"] = None
-                                    state["lifespan_active"] = False
-                                    state["shutting_down"] = False
-                                    state["lease_lost"] = False
+                                    _reset_lifespan_state(state)
+                                    reset_embedding_slot = True
+                            if reset_embedding_slot and embedding_slot is not None:
+                                embedding_slot.reset()
                             app_instance.state.boot_id = None
                     if shutdown_error is not None:
                         shutdown_result["error"] = shutdown_error
@@ -851,7 +976,7 @@ def create_v2_app(
                     active_receive.cancel()
                 raise
 
-    v2_app = FastAPI(title="租房 Agent V2 (测试应用)", lifespan=lifespan)
+    v2_app = FastAPI(title="租房 Agent V2", lifespan=lifespan)
     v2_app.state.is_v2_app = True
     v2_app.state.boot_id = None
     v2_app.state.recovery_report = None
@@ -976,6 +1101,13 @@ def create_v2_app(
             evaluation_results_dir=evaluation_results_dir,
         )
     )
+    if model_preferences is not None and embedding_slot is not None:
+        v2_app.include_router(
+            create_v2_model_settings_router(
+                model_preferences,
+                on_vector_updated=embedding_slot.replace,
+            )
+        )
     v2_app.include_router(ws_router)
     v2_app.include_router(
         create_candidate_router(_active_candidates, route_class=V2NoStoreRoute)
@@ -991,9 +1123,9 @@ def create_v2_app(
     v2_app.include_router(_skills_router())
     v2_app.include_router(docs_router)
     v2_app.include_router(knowledge_router)
-    v2_app.include_router(listings.router)
+    v2_app.include_router(listings.shared_router)
     v2_app.include_router(viewings.router)
     return v2_app
 
 
-app = create_v2_app()
+app = create_v2_app(model_preferences=ModelPreferencesStore(BACKEND_DIR / ".env"))

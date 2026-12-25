@@ -2296,6 +2296,72 @@ def test_real_cli_mocktransport_exports_diagnostics_files(
     )
 
 
+@pytest.mark.parametrize(
+    "restored, final_status", [(4000, "matched"), (4500, "mismatched")]
+)
+def test_simulated_diagnostics_follow_goal_without_moving_steps(
+    restored: int, final_status: str
+) -> None:
+    turns: list[dict[str, Any]] = [
+        {"turn": i, "simulation_goal": goal}
+        for i, goal in enumerate((0, 1, 2, 3, 3, 3, 5), start=1)
+    ]
+    # The agent chooses 4000, asks a question, then corrects to 4500 on step 6.
+    specs = v2_dialogue_offline.source_cases()["core-05"]["turns"]
+    criteria = specs[4]["expect"]["search_results"]["workspace"]["effective_criteria"]
+    for index, budget in ((3, 4000), (5, 4500), (6, restored)):
+        args = {"scope": "workspace", "max_monthly_rent_cny": budget}
+        turns[index]["reasoning"] = [
+            {"arguments": [{"tool": "search_listings", "args": args}]}
+        ]
+        turns[index]["new_traces"] = [
+            {
+                "tool": "search_listings",
+                "scope": "workspace",
+                "status": "completed",
+                "criteria": {**criteria, "max_monthly_rent_cny": budget},
+            }
+        ]
+    result = v2_dialogue_model_diagnostics.build_model_diagnostics(
+        case="core-05",
+        turns=turns,
+        provider=None,
+        report={"interaction": "simulated", "assessment": {}},
+    )
+    assert [
+        (turn["turn"], search["criteria_diagnostics"]["status"])
+        for turn in result["turns"]
+        for search in turn["search_diagnostics"]
+    ] == [(4, "mismatched"), (6, "matched"), (7, final_status)]
+
+
+def test_simulated_implicit_default_does_not_prove_execution_error() -> None:
+    diag = v2_dialogue_model_diagnostics._evaluate_criteria_alignment(
+        req_args={"scope": "workspace"},
+        applied_criteria=None,
+        trace_criteria={"max_monthly_rent_cny": 4000},
+        expected_effective={"max_monthly_rent_cny": 4500},
+        simulated=True,
+    )
+    assert diag["status"] == "mismatched"
+    assert diag["attribution_hint"] == "insufficient_evidence"
+
+
+def test_simulator_failure_does_not_blame_agent() -> None:
+    result = v2_dialogue_model_diagnostics.build_model_diagnostics(
+        case="core-05",
+        turns=[],
+        provider=None,
+        report={
+            "interaction": "simulated",
+            "failure": {"stage": "execution", "error_code": "simulator_invalid_output"},
+        },
+    )
+    assert result["failure"]["error_code"] == "simulator_invalid_output"
+    assert result["primary_category"] == "eval_blocker"
+    assert result["assessment"]["evidence_coverage"]["expected_turns"] == 5
+
+
 def test_comparison_scope_skip_anomaly_effective_criteria_and_db_diff() -> None:
     class ScriptedObservedInner:
         def __init__(self) -> None:
@@ -4249,3 +4315,689 @@ def test_render_model_diagnostics_clarifies_comparison_shortest_scope() -> None:
             "ws_probe_e",
         ),
     )
+
+
+_SEARCH_SKIPPED_KEYS = (
+    "scope",
+    "status",
+    "call_ref",
+    "batch_ref",
+    "request_index",
+    "error_code",
+    "criteria",
+    "criteria_diagnostics",
+    "district_diagnostics",
+    "candidate_analysis",
+    "providers_verdict",
+    "skip_district_priority_verdict",
+)
+_SEARCH_ACTIVE_KEYS = (
+    *_SEARCH_SKIPPED_KEYS[:6],
+    "partial_failures",
+    *_SEARCH_SKIPPED_KEYS[6:],
+)
+_SKIPPED_VERDICT = {"status": "not_applicable", "reason": "skipped_trace"}
+
+
+def test_search_diagnostics_event_edges_and_summary() -> None:
+    skip_call = ToolCallBlock(
+        id="call_skip_evt", name="search_listings", arguments={"scope": "workspace"}
+    )
+    active_call = ToolCallBlock(
+        id="call_active_evt",
+        name="search_listings",
+        arguments={
+            "scope": "platform",
+            "providers": ["anjuke"],
+            "exclude_ids": ["raw_excl_evt"],
+        },
+    )
+    receipt = {
+        "scope": "platform",
+        "empty_reason": "all_excluded",
+        "excluded": [{"id": "obs_excl_evt"}],
+        "stats": {"excluded_count": 5, "matched_count": 0, "page": 2},
+    }
+    provider = ObservedModelProvider(
+        ScriptedModelProvider(
+            steps=[
+                ScriptedStep(
+                    tool_calls=(skip_call, active_call), stop_reason="tool_use"
+                ),
+                ScriptedStep(chunks=("ok",)),
+            ]
+        ),
+        is_offline_fixture=False,
+    )
+    provider.generate(
+        ModelRequest(
+            messages=(ModelMessage(role="user", content=(TextBlock(text="找房"),)),)
+        )
+    )
+    provider.generate(
+        ModelRequest(
+            messages=(
+                ModelMessage(
+                    role="tool",
+                    content=(
+                        ToolResultBlock(
+                            tool_call_id=active_call.id,
+                            name=active_call.name,
+                            content=json.dumps(receipt),
+                        ),
+                    ),
+                ),
+            )
+        )
+    )
+    diag = v2_dialogue_model_diagnostics.build_model_diagnostics(
+        case="mixed-08",
+        turns=[
+            {
+                "turn": 1,
+                "request_start": 0,
+                "request_end": 2,
+                "model_calls": 2,
+                "reply": "UNKNOWN_FREE_TEXT_REPLY_SHOULD_HIDE",
+                "platform_requests": [],
+                "tool_events": [
+                    {
+                        "tool_call_id": skip_call.id,
+                        "tool_name": "search_listings",
+                        "batch_message_id": 701,
+                        "status": "skipped",
+                        "details": {
+                            "scope": "workspace",
+                            "error_code": "source_timeout",
+                        },
+                        "structured": {"scope": "workspace"},
+                    },
+                    {
+                        "tool_call_id": active_call.id,
+                        "tool_name": "search_listings",
+                        "batch_message_id": 701,
+                        "status": "completed",
+                        "details": {
+                            "scope": "platform",
+                            "stats": {},
+                            "excluded": [],
+                            "partial_failures": [{"code": "source_timeout"}],
+                            "source_statuses": [{"provider": "anjuke", "status": "ok"}],
+                        },
+                        "structured": {"scope": "platform"},
+                    },
+                ],
+            }
+        ],
+        provider=provider,
+        report={
+            "assessment": {
+                "overall_status": "unassessed",
+                "manual_review": {"required": True},
+            }
+        },
+    )
+    skipped, active = diag["turns"][0]["search_diagnostics"]
+    assert list(skipped) == list(_SEARCH_SKIPPED_KEYS)
+    assert "partial_failures" not in skipped
+    assert skipped["status"] == "skipped"
+    assert skipped["call_ref"] is not None
+    assert skipped["batch_ref"] is not None
+    assert skipped["request_index"] == 1
+    assert skipped["error_code"] == "source_timeout"
+    assert skipped["candidate_analysis"]["empty_basis_status"] == "skipped"
+    assert skipped["providers_verdict"] == _SKIPPED_VERDICT
+    assert skipped["skip_district_priority_verdict"] == _SKIPPED_VERDICT
+
+    assert list(active) == list(_SEARCH_ACTIVE_KEYS)
+    assert active["partial_failures"] == ["source_timeout"]
+    active_ca = active["candidate_analysis"]
+    # Explicit excluded=[] (0) must not be replaced by receipt excluded/stats counts;
+    # empty stats={} must still fall back to the receipt stats (page=2).
+    assert active_ca["excluded_count"] == 0
+    assert active_ca["empty_reason"] == "all_excluded"
+    assert active_ca["page"] == 2
+    assert len(active_ca["exclude_ids_applied"]) == 1
+
+    assert [(item["scope"], item["reason"]) for item in diag["unassessed_items"]] == [
+        ("reply_text", "reply_prose_redacted_for_safety"),
+        ("skip_district_priority", "missing_skip_district_priority_evidence"),
+        ("platform_target_district", "missing_target_district_evidence"),
+        ("token_usage", "token_usage_missing"),
+        ("cache_usage", "cache_telemetry_missing"),
+        ("manual_review", "manual_review_pending"),
+    ]
+    assert diag["safety"]["redacted_reply_turns"] == [1]
+    assert diag["safety"]["invalid_tool_argument_calls"] == 0
+    _assert_sanitized_blob(
+        json.dumps(diag, ensure_ascii=False),
+        forbidden_ids=(
+            "call_skip_evt",
+            "call_active_evt",
+            "raw_excl_evt",
+            "obs_excl_evt",
+        ),
+    )
+
+
+def test_search_diagnostics_fallback_parity_and_normalization() -> None:
+    diag = v2_dialogue_model_diagnostics.build_model_diagnostics(
+        case="core-05",
+        turns=[
+            {
+                "turn": 1,
+                "reasoning": [
+                    {
+                        "arguments": [
+                            {
+                                "tool": "search_listings",
+                                "args": {
+                                    "scope": "platform",
+                                    "providers": ["anjuke"],
+                                    "exclude_ids": ["raw_excl_fb"],
+                                },
+                            }
+                        ]
+                    }
+                ],
+                "new_traces": [
+                    {
+                        "tool": "search_listings",
+                        "scope": "workspace",
+                        "status": "skipped",
+                    },
+                    {
+                        "tool": "search_listings",
+                        "scope": "platform",
+                        "status": "mystery_status",
+                        "criteria": {"city": "杭州"},
+                        "source_statuses": [
+                            "not_a_mapping",
+                            {"provider": "anjuke", "status": "ok"},
+                        ],
+                    },
+                    {
+                        "tool": "search_listings",
+                        "scope": "bogus_scope",
+                        "status": "completed",
+                    },
+                ],
+            }
+        ],
+        provider=None,
+        report={"assessment": {"overall_status": "unassessed"}},
+    )
+    skipped, platform, unknown = diag["turns"][0]["search_diagnostics"]
+    assert list(skipped) == list(_SEARCH_SKIPPED_KEYS)
+    assert "partial_failures" not in skipped
+    assert skipped["call_ref"] is None
+    assert skipped["batch_ref"] is None
+    assert skipped["request_index"] is None
+    assert skipped["error_code"] is None
+    assert skipped["candidate_analysis"]["empty_basis_status"] == "skipped"
+    assert skipped["providers_verdict"] == _SKIPPED_VERDICT
+    assert skipped["skip_district_priority_verdict"] == _SKIPPED_VERDICT
+
+    assert list(platform) == list(_SEARCH_ACTIVE_KEYS)
+    assert platform["status"] == "completed"
+    assert platform["call_ref"] is None
+    assert platform["batch_ref"] is None
+    assert platform["request_index"] is None
+    assert platform["error_code"] is None
+    assert platform["partial_failures"] == []
+    assert len(platform["candidate_analysis"]["exclude_ids_applied"]) == 1
+    assert platform["providers_verdict"]["requested"] == ["anjuke"]
+    assert platform["providers_verdict"]["source_statuses"] == [
+        {"provider": "anjuke", "status": "ok"}
+    ]
+
+    assert unknown["scope"] == "unknown"
+    assert unknown["providers_verdict"] == {
+        "status": "not_applicable",
+        "reason": "workspace_scope",
+    }
+    _assert_sanitized_blob(
+        json.dumps(diag, ensure_ascii=False), forbidden_ids=("raw_excl_fb",)
+    )
+
+
+def test_search_diagnostics_fallback_ambiguous_reasoning_stays_unmapped() -> None:
+    diag = v2_dialogue_model_diagnostics.build_model_diagnostics(
+        case="core-05",
+        turns=[
+            {
+                "turn": 1,
+                "reasoning": [
+                    {
+                        "arguments": [
+                            {
+                                "tool": "search_listings",
+                                "args": {"scope": "platform", "providers": ["anjuke"]},
+                            },
+                            {
+                                "tool": "search_listings",
+                                "args": {"scope": "platform", "providers": ["beike"]},
+                            },
+                        ]
+                    }
+                ],
+                "new_traces": [
+                    {
+                        "tool": "search_listings",
+                        "scope": "platform",
+                        "status": "completed",
+                        "criteria": {"city": "杭州"},
+                    }
+                ],
+            }
+        ],
+        provider=None,
+        report={"assessment": {"overall_status": "unassessed"}},
+    )
+    ambiguous = diag["turns"][0]["search_diagnostics"][0]
+    assert ambiguous["providers_verdict"]["status"] == "missing_evidence"
+    assert (
+        ambiguous["district_diagnostics"]["target_alignment"]["status"]
+        == "missing_evidence"
+    )
+
+
+def test_extract_turn_deviations_locks_multi_anomaly_order_and_shapes() -> None:
+    """Lock ordering, fallbacks, split rules, dedup (incl. None), and key order."""
+    devs = v2_dialogue_model_diagnostics._extract_turn_deviations(
+        turn_no=2,
+        turn_requests=[
+            {
+                "request_index": 0,
+                "tool_calls": [
+                    {
+                        "tool": "search_listings",
+                        "call_ref": "call_invalid",
+                        "closed_set_valid": False,
+                        "unknown_field_count": 1,
+                        "type_errors": ["bad_type"],
+                        "enum_errors": None,
+                        "range_errors": ["bad_range"],
+                    }
+                ],
+            }
+        ],
+        turn_events=[
+            # Suppressed because call_search_a already emitted deviations.
+            {
+                "tool": "search_listings",
+                "call_ref": "call_search_a",
+                "batch_ref": "batch_1",
+                "request_index": 1,
+                "status": "failed",
+                "error_code": "tool_error",
+            },
+            # Emitted because the skipped search diagnostic emitted no deviation.
+            {
+                "tool": "",
+                "call_ref": "call_skipped",
+                "batch_ref": "batch_1",
+                "request_index": 1,
+                "status": "error",
+                "error_code": None,
+            },
+            # Emitted as source_failure; second event with same call_ref is deduped.
+            {
+                "tool": "search_listings",
+                "call_ref": "call_src_ev",
+                "batch_ref": "batch_2",
+                "request_index": 3,
+                "status": "failed",
+                "error_code": "source_timeout",
+            },
+            {
+                "tool": "search_listings",
+                "call_ref": "call_src_ev",
+                "batch_ref": "batch_2",
+                "request_index": 3,
+                "status": "error",
+                "error_code": "tool_error",
+            },
+            # First call_ref=None failure emitted; second call_ref=None failure deduped.
+            {
+                "tool": "compare_listings",
+                "call_ref": None,
+                "batch_ref": "batch_3",
+                "request_index": 4,
+                "status": "failed",
+                "error_code": "tool_error",
+            },
+            {
+                "tool": "search_listings",
+                "call_ref": None,
+                "batch_ref": "batch_3",
+                "request_index": 4,
+                "status": "error",
+                "error_code": "source_timeout",
+            },
+        ],
+        search_diagnostics=[
+            {
+                "status": "skipped",
+                "scope": "platform",
+                "call_ref": "call_skipped",
+                "error_code": "source_timeout",
+                "providers_verdict": {
+                    "status": "mismatched",
+                    "mismatch_reasons": ["requested_providers_mismatch"],
+                },
+            },
+            # Search A: invalid_provider_in_request does NOT suppress source_failure;
+            # mutually exclusive branches prefer requested/invalid/dedup over elif.
+            {
+                "status": "completed",
+                "scope": None,
+                "request_index": 1,
+                "call_ref": "call_search_a",
+                "batch_ref": "batch_1",
+                "error_code": "",
+                "providers_verdict": {
+                    "status": "mismatched",
+                    "source_health_verdict": {"status": "mismatched"},
+                    "source_statuses": None,
+                    "mismatch_reasons": [
+                        "invalid_provider_in_request",
+                        "executed_providers_mismatch",
+                    ],
+                    "expected": ["anjuke"],
+                    "requested": ["bad"],
+                    "executed": ["beike"],
+                },
+                "skip_district_priority_verdict": {
+                    "status": "mismatched",
+                    "mismatch_reasons": [
+                        "requested_flag_mismatch",
+                        "executed_flag_mismatch",
+                    ],
+                    "expected": True,
+                    "requested": False,
+                    "executed": False,
+                },
+                "criteria_diagnostics": {
+                    "status": "mismatched",
+                    "attribution_hint": "model_parameter_error",
+                    "mismatch_fields": ["max_monthly_rent_cny"],
+                    "effective": {"max_monthly_rent_cny": 5000},
+                },
+                "district_diagnostics": {
+                    "target_alignment": {
+                        "status": "mismatched",
+                        "attribution_hint": None,
+                        "expected": "滨江区",
+                        "requested": "滨江区",
+                        "executed": "西湖区",
+                    }
+                },
+                "candidate_analysis": {
+                    "dedup_basis_status": "insufficient_dedup_evidence",
+                    "empty_basis_status": "missing",
+                    "excluded_count": 0,
+                    "empty_reason": "all_excluded",
+                },
+            },
+            # Search B: requested_providers_mismatch suppresses source_failure even with
+            # health mismatch and source error_code.
+            {
+                "status": "completed",
+                "scope": "platform",
+                "request_index": 2,
+                "call_ref": "call_search_b",
+                "batch_ref": "batch_1",
+                "error_code": "source_timeout",
+                "providers_verdict": {
+                    "status": "mismatched",
+                    "source_health_verdict": {"status": "mismatched"},
+                    "mismatch_reasons": ["requested_providers_mismatch"],
+                    "expected": ["anjuke"],
+                    "requested": ["beike"],
+                    "executed": ["beike"],
+                },
+            },
+            # Search C: source_failure via err_code alone + all elif/fallback branches.
+            {
+                "status": "failed",
+                "scope": "platform",
+                "request_index": 2,
+                "call_ref": "call_search_c",
+                "batch_ref": "batch_1",
+                "error_code": "source_timeout",
+                "providers_verdict": {
+                    "status": "mismatched",
+                    "source_health_verdict": {"status": "matched"},
+                    "source_statuses": [{"provider": "anjuke", "status": "timeout"}],
+                    "mismatch_reasons": ["executed_providers_mismatch"],
+                    "expected": ["anjuke"],
+                    "requested": [],
+                    "executed": ["beike"],
+                },
+                "skip_district_priority_verdict": {
+                    "status": "mismatched",
+                    "mismatch_reasons": ["executed_flag_mismatch"],
+                    "requested": True,
+                    "executed": False,
+                },
+                "criteria_diagnostics": {
+                    "status": "mismatched",
+                    "attribution_hint": None,
+                    "mismatch_fields": ["city"],
+                    "effective": {"city": "上海"},
+                },
+                "candidate_analysis": {
+                    "dedup_basis_status": "not_applicable",
+                    "empty_basis_status": "missing",
+                    "missing_fields": ["empty_reason"],
+                },
+            },
+        ],
+        comparison_diagnostics=[
+            {
+                "coverage_status": "source_mismatch",
+                "expected_scope": "workspace",
+                "scope": "platform",
+                "request_index": 3,
+                "call_ref": "call_cmp",
+                "batch_ref": "batch_2",
+            }
+        ],
+        skip_anomalies=[
+            {"reason": None, "tool": "", "call_ref": "call_sa", "batch_ref": "batch_2"}
+        ],
+        approval_diag={"decision": "reject", "decision_card_ref": "card_ref_1"},
+        db_diff={"status": "computed", "appointments_delta": 1},
+    )
+
+    assert [
+        (d["category"], d["reason_code"], d["scope"], d["refs"].get("call_ref"))
+        for d in devs
+    ] == [
+        (
+            "model_parameter_error",
+            "invalid_tool_arguments",
+            "tool_call:search_listings",
+            "call_invalid",
+        ),
+        (
+            "source_failure",
+            "source_status_not_ok",
+            "search_listings:unknown",
+            "call_search_a",
+        ),
+        (
+            "model_parameter_error",
+            "providers_mismatch",
+            "search_listings:unknown",
+            "call_search_a",
+        ),
+        (
+            "model_parameter_error",
+            "skip_district_priority_mismatch",
+            "search_listings:unknown",
+            "call_search_a",
+        ),
+        (
+            "model_parameter_error",
+            "requested_criteria_mismatch",
+            "search_listings:unknown",
+            "call_search_a",
+        ),
+        (
+            "execution_deviation",
+            "target_district_mismatch",
+            "search_listings:unknown",
+            "call_search_a",
+        ),
+        (
+            "insufficient_evidence",
+            "insufficient_dedup_evidence",
+            "search_listings:unknown",
+            "call_search_a",
+        ),
+        (
+            "model_parameter_error",
+            "providers_mismatch",
+            "search_listings:platform",
+            "call_search_b",
+        ),
+        (
+            "source_failure",
+            "source_timeout",
+            "search_listings:platform",
+            "call_search_c",
+        ),
+        (
+            "execution_deviation",
+            "executed_providers_mismatch",
+            "search_listings:platform",
+            "call_search_c",
+        ),
+        (
+            "execution_deviation",
+            "executed_flag_mismatch",
+            "search_listings:platform",
+            "call_search_c",
+        ),
+        (
+            "execution_deviation",
+            "effective_criteria_mismatch",
+            "search_listings:platform",
+            "call_search_c",
+        ),
+        (
+            "insufficient_evidence",
+            "empty_basis_missing",
+            "search_listings:platform",
+            "call_search_c",
+        ),
+        (
+            "model_parameter_error",
+            "comparison_source_mismatch",
+            "compare_listings",
+            "call_cmp",
+        ),
+        ("execution_deviation", "unexpected_skipped_tool", "tool", "call_sa"),
+        ("execution_deviation", "tool_execution_failed", "tool", "call_skipped"),
+        ("source_failure", "source_timeout", "search_listings", "call_src_ev"),
+        ("execution_deviation", "tool_error", "compare_listings", None),
+        ("execution_deviation", "rejected_write_persisted", "db", None),
+    ]
+
+    expected_keys = [
+        "category",
+        "reason_code",
+        "error_turn",
+        "scope",
+        "expected",
+        "actual",
+        "refs",
+    ]
+    for d in devs:
+        assert list(d.keys()) == expected_keys
+
+    assert list(devs[0]["actual"].keys()) == [
+        "unknown_field_count",
+        "type_errors",
+        "enum_errors",
+        "range_errors",
+    ]
+    assert devs[0]["actual"]["enum_errors"] == []
+    assert list(devs[0]["refs"].keys()) == ["turn", "request_index", "call_ref"]
+
+    assert devs[1]["actual"] == {"source_statuses": [], "health_status": "mismatched"}
+    assert list(devs[1]["actual"].keys()) == ["source_statuses", "health_status"]
+    assert list(devs[1]["refs"].keys()) == [
+        "turn",
+        "request_index",
+        "call_ref",
+        "batch_ref",
+    ]
+    assert list(devs[2]["actual"].keys()) == ["requested", "executed"]
+    assert list(devs[3]["actual"].keys()) == ["requested", "executed"]
+    assert list(devs[5]["actual"].keys()) == ["requested", "executed"]
+    assert list(devs[6]["actual"].keys()) == [
+        "dedup_basis_status",
+        "excluded_count",
+        "empty_reason",
+    ]
+    assert devs[9]["expected"] == {"providers": ["anjuke"]}
+    assert list(devs[14]["refs"].keys()) == ["turn", "call_ref", "batch_ref"]
+    assert list(devs[15]["actual"].keys()) == ["status", "error_code"]
+    assert devs[15]["actual"] == {"status": "error", "error_code": None}
+    assert list(devs[18]["refs"].keys()) == ["turn", "card_ref"]
+    assert devs[18]["refs"] == {"turn": 2, "card_ref": "card_ref_1"}
+
+
+@pytest.mark.parametrize(
+    ("approval_diag", "db_diff"),
+    [
+        ({"decision": None}, {"status": "computed", "budget_changed": True}),
+        ({"decision": "reject"}, {"status": "initial", "budget_changed": True}),
+        (
+            {"decision": "reject"},
+            {
+                "status": "computed",
+                "budget_changed": False,
+                "added_listings": [],
+                "removed_listings": [{"id_ref": "id_ref_1"}],
+                "added_memories": [],
+                "appointments_delta": None,
+            },
+        ),
+    ],
+)
+def test_extract_turn_deviations_none_call_ref_dedup_and_rejected_write_boundaries(
+    approval_diag: dict[str, Any], db_diff: dict[str, Any]
+) -> None:
+    devs = v2_dialogue_model_diagnostics._extract_turn_deviations(
+        turn_no=1,
+        turn_requests=[],
+        turn_events=[
+            {
+                "tool": "search_listings",
+                "call_ref": None,
+                "batch_ref": "batch_1",
+                "request_index": 0,
+                "status": "failed",
+                "error_code": "tool_error",
+            }
+        ],
+        search_diagnostics=[],
+        comparison_diagnostics=[],
+        skip_anomalies=[
+            {
+                "reason": "unexpected_skipped_tool",
+                "tool": "search_listings",
+                "call_ref": None,
+                "batch_ref": "batch_1",
+            }
+        ],
+        approval_diag=approval_diag,
+        db_diff=db_diff,
+    )
+    assert [(d["reason_code"], d["refs"].get("call_ref")) for d in devs] == [
+        ("unexpected_skipped_tool", None)
+    ]

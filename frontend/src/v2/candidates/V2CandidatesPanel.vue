@@ -10,9 +10,19 @@ import {
 import { useModalDialog } from '../../useModalDialog'
 import {
   formatAmount,
-  type ListingCorrection,
+  type CorrectionField,
   type ListingInput,
 } from '../../listings'
+import {
+  CANDIDATE_CORRECTION_FIELDS,
+  CANDIDATE_CORRECTION_LABELS,
+  buildCandidateCorrection,
+  createCorrectionDraft,
+  describeCorrectionField,
+  setCorrectionText,
+  setCorrectionUnknown,
+  type CandidateCorrectionDraft,
+} from './correctionForm'
 import {
   compareCandidates,
   confirmCandidate,
@@ -27,6 +37,7 @@ import type { CandidateItem } from './types'
 const props = defineProps<{ workspaceId: string; workspaceName: string }>()
 const emit = defineEmits<{ close: [] }>()
 const titleId = useId()
+const fieldIdPrefix = useId()
 const { close, dismissBackdrop, dismissOnCancel } = useModalDialog(() =>
   emit('close'),
 )
@@ -54,16 +65,7 @@ const editing = ref<CandidateItem | null>(null)
 const creating = ref(false)
 const deleting = ref<string | null>(null)
 const formError = ref('')
-const fields = [
-  ['monthly_rent_cny', '月租'],
-  ['min_lease_months', '最短租期（月）'],
-  ['address', '地址'],
-  ['monthly_management_fee_cny', '月管理费'],
-  ['agency_fee_cny', '中介费'],
-  ['deposit_cny', '押金'],
-] as const
-type Field = (typeof fields)[number][0]
-const draft = ref<Partial<Record<Field, string>>>({})
+const draft = ref<CandidateCorrectionDraft>(createCorrectionDraft())
 const newDraft = ref({
   title: '',
   city: '',
@@ -95,7 +97,7 @@ const feeLabels: Record<string, string> = {
   agency_fee_cny: '中介费',
   deposit_cny: '押金',
 }
-const fieldLabels: Record<string, string> = Object.fromEntries(fields)
+const fieldLabels: Record<string, string> = CANDIDATE_CORRECTION_LABELS
 const freshnessLabels = {
   fresh: '来源快照在有效期内',
   stale: '来源快照已过期，状态待核实',
@@ -106,45 +108,31 @@ function edit(item: CandidateItem) {
   editing.value = item
   creating.value = false
   formError.value = ''
-  draft.value = {}
+  draft.value = createCorrectionDraft()
+}
+function updateFieldText(field: CorrectionField, value: string) {
+  formError.value = ''
+  draft.value = setCorrectionText(draft.value, field, value)
+}
+function toggleUnknown(field: CorrectionField, markUnknown: boolean) {
+  formError.value = ''
+  draft.value = setCorrectionUnknown(draft.value, field, markUnknown)
 }
 async function saveEdit() {
-  const data: ListingCorrection = {}
-  for (const [field] of fields) {
-    const value = draft.value[field]
-    if (value === undefined) continue
-    if (field === 'address') data.address = value.trim() || null
-    else {
-      const number = value.trim() === '' ? null : Number(value)
-      if (
-        number !== null &&
-        (!Number.isSafeInteger(number) ||
-          number <
-            (field === 'monthly_rent_cny' || field === 'min_lease_months'
-              ? 1
-              : 0))
-      ) {
-        formError.value = '请输入有效的整数金额或月数。'
-        return
-      }
-      if (field === 'monthly_rent_cny') {
-        if (number === null) {
-          formError.value = '月租不能为空。'
-          return
-        }
-        data.monthly_rent_cny = number
-      } else data[field] = number
-    }
-  }
-  if (!Object.keys(data).length) {
-    formError.value = '请填写至少一项要确认的字段。'
+  if (!editing.value) return
+  formError.value = ''
+  const result = buildCandidateCorrection(editing.value.listing, draft.value)
+  if (!result.ok) {
+    formError.value = result.error
     return
   }
-  if (
-    editing.value &&
-    (await controller.confirm(editing.value.listing.id, data))
-  )
+  if (!result.changed) {
+    formError.value = '未修改或选择要确认的字段（留空会保留原值），未提交。'
+    return
+  }
+  if (await controller.confirm(editing.value.listing.id, result.data)) {
     editing.value = null
+  }
 }
 async function saveNew() {
   const d = newDraft.value
@@ -295,25 +283,79 @@ onBeforeUnmount(() => controller.dispose())
       </form>
       <form v-if="editing" class="candidate-form" @submit.prevent="saveEdit">
         <h3>确认字段 · {{ editing.listing.title }}</h3>
-        <p>只填写已核实的字段；来源原值和确认值分别保留。</p>
-        <label v-for="[field, label] in fields" :key="field"
-          >{{ label }}
+        <p class="candidate-form-hint">
+          未填写或清空后保留原值；非月租字段可显式勾选“标为未知”并可随时取消；金额填
+          0 表示不收；月租不能设为未知。来源原值和确认值分别保留。
+        </p>
+        <div
+          v-for="meta in CANDIDATE_CORRECTION_FIELDS"
+          :key="meta.key"
+          class="candidate-field-row"
+        >
+          <div class="candidate-field-head">
+            <label :for="`${fieldIdPrefix}-${meta.key}`">{{
+              meta.label
+            }}</label>
+            <label v-if="meta.allowUnknown" class="candidate-unknown-toggle">
+              <input
+                type="checkbox"
+                :data-field="meta.key"
+                :checked="draft[meta.key].markUnknown"
+                :disabled="state.saving"
+                @change="
+                  toggleUnknown(
+                    meta.key,
+                    ($event.target as HTMLInputElement).checked,
+                  )
+                "
+              />
+              <span>标为未知</span>
+            </label>
+            <span v-else class="candidate-required-note">必填，不能未知</span>
+          </div>
           <input
-            :value="draft[field] ?? ''"
-            :placeholder="String(editing.listing[field] ?? '未知')"
-            @input="draft[field] = ($event.target as HTMLInputElement).value"
+            :id="`${fieldIdPrefix}-${meta.key}`"
+            :name="meta.key"
+            type="text"
+            :inputmode="meta.kind === 'text' ? undefined : 'numeric'"
+            :maxlength="meta.kind === 'text' ? meta.max : undefined"
+            :value="draft[meta.key].text"
+            :disabled="state.saving || draft[meta.key].markUnknown"
+            :placeholder="
+              draft[meta.key].markUnknown ? '保存后将标为未知' : '留空保留原值'
+            "
+            :aria-describedby="`${fieldIdPrefix}-${meta.key}-note`"
+            @input="
+              updateFieldText(
+                meta.key,
+                ($event.target as HTMLInputElement).value,
+              )
+            "
           />
-          <small v-if="editing.listing.confirmed_fields[field]">
-            来源
-            {{
-              editing.listing.confirmed_fields[field]?.source_value ?? '未知'
-            }}
-            · 已确认
-            {{ editing.listing.confirmed_fields[field]?.value ?? '未知' }}
+          <small
+            :id="`${fieldIdPrefix}-${meta.key}-note`"
+            class="candidate-field-note"
+          >
+            {{ describeCorrectionField(editing.listing, meta) }}
+            <template v-if="draft[meta.key].markUnknown">
+              · 待提交：标为未知
+            </template>
           </small>
-        </label>
-        <button :disabled="state.saving">保存确认</button>
-        <button type="button" @click="editing = null">取消</button>
+        </div>
+        <div class="candidate-actions">
+          <button :disabled="state.saving">保存确认</button>
+          <button
+            type="button"
+            @click="
+              () => {
+                editing = null
+                formError = ''
+              }
+            "
+          >
+            取消
+          </button>
+        </div>
       </form>
       <p v-if="formError && (editing || creating)" role="alert">
         {{ formError }}
@@ -490,14 +532,63 @@ onBeforeUnmount(() => controller.dispose())
   gap: 4px;
   margin: 8px 0;
 }
+.candidate-form-hint {
+  margin: 6px 0 10px;
+  font-size: 0.88em;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.candidate-field-row {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0;
+}
+.candidate-field-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.candidate-field-head > label:first-child {
+  margin: 0;
+  font-weight: 600;
+}
+.candidate-form .candidate-unknown-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 0.9em;
+  cursor: pointer;
+}
+.candidate-unknown-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+.candidate-required-note,
+.candidate-field-note {
+  font-size: 0.84em;
+  line-height: 1.4;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
 .candidate-dialog button,
-.candidate-form input {
+.candidate-form input[type='text'],
+.candidate-form input:not([type]) {
   font: inherit;
   padding: 6px 10px;
   border: 1px solid #8887;
   border-radius: 6px;
   color: inherit;
   background: transparent;
+}
+@media (max-width: 640px) {
+  .candidate-unknown-toggle,
+  .candidate-dialog button {
+    min-height: 36px;
+  }
 }
 .candidate-dialog button:not(:disabled) {
   cursor: pointer;

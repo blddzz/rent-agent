@@ -10,7 +10,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from threading import Event
 from time import perf_counter
-from typing import Any
+from typing import Any, TypeGuard
 
 from app.agent_core.budget import estimate_input_tokens
 from app.llm import (
@@ -535,6 +535,176 @@ def _is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+_ERROR_BUCKET_KEYS = ("type_errors", "enum_errors", "range_errors")
+
+
+def _is_str_list(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _sanitize_string_item(
+    value: str,
+    spec: _FieldSpec,
+    *,
+    id_anonymizer: IdAnonymizer,
+    known_fixture_ids: AbstractSet[str],
+) -> tuple[str | None, str, bool]:
+    if spec.is_id:
+        safe_val, status = _sanitize_id_value(
+            value,
+            id_anonymizer=id_anonymizer,
+            known_fixture_ids=known_fixture_ids,
+        )
+        return safe_val, status, status != "fixture_verified"
+    safe_val, status = sanitize_fixture_string(value, allowed=spec.safe_literals)
+    return safe_val, status, safe_val == "[REDACTED]"
+
+
+def _audit_scalar_field(
+    spec: _FieldSpec, val: object
+) -> tuple[str | None, dict[str, Any]]:
+    if spec.kind == "bool":
+        if not isinstance(val, bool):
+            return "type_errors", {"status": "invalid_type"}
+        return None, {"status": "valid_bool", "value": val}
+    if not _is_strict_int(val):
+        return "type_errors", {"status": "invalid_type"}
+    assert isinstance(val, int)
+    out_of_range = (spec.min_value is not None and val < spec.min_value) or (
+        spec.max_value is not None and val > spec.max_value
+    )
+    if out_of_range:
+        return "range_errors", {"status": "out_of_range", "value": val}
+    return None, {"status": "valid_int", "value": val}
+
+
+def _audit_enum_field(
+    spec: _FieldSpec, val: object
+) -> tuple[str | None, dict[str, Any]]:
+    if spec.kind == "enum":
+        if not isinstance(val, str):
+            return "type_errors", {"status": "invalid_type"}
+        if spec.allowed_values is not None and val not in spec.allowed_values:
+            return "enum_errors", {
+                "status": "invalid_enum",
+                "value": "[REDACTED]",
+                "value_redacted": True,
+            }
+        return None, {"status": "valid_enum", "value": val}
+    if not _is_str_list(val):
+        return "type_errors", {"status": "invalid_type"}
+    if spec.allowed_values is not None:
+        valid_items = [item for item in val if item in spec.allowed_values]
+        invalid_count = len(val) - len(valid_items)
+        if invalid_count:
+            return "enum_errors", {
+                "status": "invalid_enum",
+                "valid_items": valid_items,
+                "invalid_item_count": invalid_count,
+            }
+    return None, {"status": "valid_enum_list", "value": list(val)}
+
+
+def _audit_string_field(
+    spec: _FieldSpec,
+    val: object,
+    *,
+    id_anonymizer: IdAnonymizer,
+    known_fixture_ids: AbstractSet[str],
+) -> tuple[str | None, dict[str, Any]]:
+    if spec.kind == "str":
+        if not isinstance(val, str):
+            return "type_errors", {"status": "invalid_type"}
+        safe_val, vstatus, redacted = _sanitize_string_item(
+            val,
+            spec,
+            id_anonymizer=id_anonymizer,
+            known_fixture_ids=known_fixture_ids,
+        )
+        return None, {
+            "status": vstatus,
+            "value": safe_val,
+            "value_redacted": redacted,
+            "char_length": len(val),
+        }
+
+    if not _is_str_list(val):
+        return "type_errors", {"status": "invalid_type"}
+    sanitized_items = [
+        _sanitize_string_item(
+            item,
+            spec,
+            id_anonymizer=id_anonymizer,
+            known_fixture_ids=known_fixture_ids,
+        )
+        for item in val
+    ]
+    report: dict[str, Any] = {
+        "status": "valid_str_list",
+        "count": len(val),
+        "items": [item for item, _, _ in sanitized_items],
+    }
+    if spec.is_id:
+        anonymized_count = sum(
+            1 for _, st, _ in sanitized_items if st == "anonymized_id"
+        )
+        if anonymized_count:
+            report["status"] = "anonymized_id_list"
+        report["anonymized_count"] = anonymized_count
+    report["redacted_count"] = sum(1 for _, _, redacted in sanitized_items if redacted)
+    return None, report
+
+
+def _audit_int_dict_field(
+    spec: _FieldSpec, val: object
+) -> tuple[str | None, dict[str, Any]]:
+    if not isinstance(val, Mapping) or any(
+        not isinstance(k, str) or not _is_strict_int(v) for k, v in val.items()
+    ):
+        return "type_errors", {"status": "invalid_type"}
+    out_of_range = any(
+        spec.min_value is not None and int(v) < spec.min_value for v in val.values()
+    )
+    sanitized_entries: dict[str, int] = {}
+    for raw_k, raw_v in val.items():
+        safe_k, _ = sanitize_fixture_string(raw_k, allowed=OFFLINE_FIXTURE_DISTRICTS)
+        key_label = safe_k if safe_k is not None else "[REDACTED]"
+        if key_label == "[REDACTED]" and key_label in sanitized_entries:
+            key_label = f"[REDACTED]_{len(sanitized_entries) + 1}"
+        sanitized_entries[key_label] = int(raw_v)
+    return (
+        "range_errors" if out_of_range else None,
+        {
+            "status": "out_of_range" if out_of_range else "valid_int_dict",
+            "entry_count": len(val),
+            "entries": sanitized_entries,
+        },
+    )
+
+
+def _audit_non_object_field(
+    spec: _FieldSpec,
+    val: object,
+    *,
+    id_anonymizer: IdAnonymizer,
+    known_fixture_ids: AbstractSet[str],
+) -> tuple[str | None, dict[str, Any]] | None:
+    if spec.kind in {"bool", "int"}:
+        return _audit_scalar_field(spec, val)
+    if spec.kind in {"enum", "enum_list"}:
+        return _audit_enum_field(spec, val)
+    if spec.kind in {"str", "str_list"}:
+        return _audit_string_field(
+            spec,
+            val,
+            id_anonymizer=id_anonymizer,
+            known_fixture_ids=known_fixture_ids,
+        )
+    if spec.kind == "int_dict":
+        return _audit_int_dict_field(spec, val)
+    return None
+
+
 def _audit_object(
     schema: dict[str, _FieldSpec],
     raw_args: object,
@@ -555,12 +725,11 @@ def _audit_object(
             "per_field": {},
         }
 
+    known_fields: list[str] = []
     unknown_fields: list[str] = []
     unknown_field_count = 0
-    known_fields: list[str] = []
-    type_errors: list[str] = []
-    enum_errors: list[str] = []
-    range_errors: list[str] = []
+    nested_valid = True
+    error_buckets: dict[str, list[str]] = {key: [] for key in _ERROR_BUCKET_KEYS}
     per_field: dict[str, dict[str, Any]] = {}
 
     for key, val in raw_args.items():
@@ -568,165 +737,20 @@ def _audit_object(
             unknown_fields.append("<unknown_field>")
             unknown_field_count += 1
             continue
-        key_str = key
-        known_fields.append(key_str)
-        spec = schema[key_str]
+        known_fields.append(key)
+        spec = schema[key]
         if val is None:
-            if not spec.nullable:
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_null", "value": None}
+            if spec.nullable:
+                per_field[key] = {"status": "explicit_null", "value": None}
             else:
-                per_field[key_str] = {"status": "explicit_null", "value": None}
+                error_buckets["type_errors"].append(key)
+                per_field[key] = {"status": "invalid_null", "value": None}
             continue
 
-        if spec.kind == "bool":
-            if not isinstance(val, bool):
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_type"}
-            else:
-                per_field[key_str] = {"status": "valid_bool", "value": val}
-        elif spec.kind == "int":
-            if not _is_strict_int(val):
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_type"}
-            else:
-                assert isinstance(val, int)
-                out_of_range = (
-                    spec.min_value is not None and val < spec.min_value
-                ) or (spec.max_value is not None and val > spec.max_value)
-                if out_of_range:
-                    range_errors.append(key_str)
-                    per_field[key_str] = {"status": "out_of_range", "value": val}
-                else:
-                    per_field[key_str] = {"status": "valid_int", "value": val}
-        elif spec.kind == "enum":
-            if not isinstance(val, str):
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_type"}
-            elif spec.allowed_values is not None and val not in spec.allowed_values:
-                enum_errors.append(key_str)
-                per_field[key_str] = {
-                    "status": "invalid_enum",
-                    "value": "[REDACTED]",
-                    "value_redacted": True,
-                }
-            else:
-                per_field[key_str] = {"status": "valid_enum", "value": val}
-        elif spec.kind == "enum_list":
-            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_type"}
-            elif spec.allowed_values is not None and any(
-                x not in spec.allowed_values for x in val
-            ):
-                enum_errors.append(key_str)
-                per_field[key_str] = {
-                    "status": "invalid_enum",
-                    "valid_items": [x for x in val if x in spec.allowed_values],
-                    "invalid_item_count": sum(
-                        1 for x in val if x not in spec.allowed_values
-                    ),
-                }
-            else:
-                per_field[key_str] = {"status": "valid_enum_list", "value": list(val)}
-        elif spec.kind == "str":
-            if not isinstance(val, str):
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_type"}
-            elif spec.is_id:
-                safe_val, vstatus = _sanitize_id_value(
-                    val,
-                    id_anonymizer=id_anonymizer,
-                    known_fixture_ids=known_fixture_ids,
-                )
-                per_field[key_str] = {
-                    "status": vstatus,
-                    "value": safe_val,
-                    "value_redacted": vstatus != "fixture_verified",
-                    "char_length": len(val),
-                }
-            else:
-                safe_val, vstatus = sanitize_fixture_string(
-                    val,
-                    allowed=spec.safe_literals,
-                )
-                per_field[key_str] = {
-                    "status": vstatus,
-                    "value": safe_val,
-                    "value_redacted": safe_val == "[REDACTED]",
-                    "char_length": len(val),
-                }
-        elif spec.kind == "str_list":
-            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_type"}
-            elif spec.is_id:
-                sanitized_items = [
-                    _sanitize_id_value(
-                        x,
-                        id_anonymizer=id_anonymizer,
-                        known_fixture_ids=known_fixture_ids,
-                    )
-                    for x in val
-                ]
-                anonymized_count = sum(
-                    1 for _, st in sanitized_items if st == "anonymized_id"
-                )
-                redacted_count = sum(
-                    1 for _, st in sanitized_items if st != "fixture_verified"
-                )
-                per_field[key_str] = {
-                    "status": (
-                        "anonymized_id_list" if anonymized_count else "valid_str_list"
-                    ),
-                    "count": len(val),
-                    "items": [item for item, _ in sanitized_items],
-                    "anonymized_count": anonymized_count,
-                    "redacted_count": redacted_count,
-                }
-            else:
-                sanitized_items = [
-                    sanitize_fixture_string(x, allowed=spec.safe_literals) for x in val
-                ]
-                per_field[key_str] = {
-                    "status": "valid_str_list",
-                    "count": len(val),
-                    "items": [item for item, _ in sanitized_items],
-                    "redacted_count": sum(
-                        1 for item, _ in sanitized_items if item == "[REDACTED]"
-                    ),
-                }
-        elif spec.kind == "int_dict":
-            if not isinstance(val, Mapping) or any(
-                not isinstance(k, str) or not _is_strict_int(v) for k, v in val.items()
-            ):
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_type"}
-            else:
-                out_of_range = any(
-                    spec.min_value is not None and int(v) < spec.min_value
-                    for v in val.values()
-                )
-                if out_of_range:
-                    range_errors.append(key_str)
-                sanitized_entries: dict[str, int] = {}
-                for raw_k, raw_v in val.items():
-                    safe_k, _ = sanitize_fixture_string(
-                        raw_k, allowed=OFFLINE_FIXTURE_DISTRICTS
-                    )
-                    key_label = safe_k if safe_k is not None else "[REDACTED]"
-                    if key_label == "[REDACTED]" and key_label in sanitized_entries:
-                        key_label = f"[REDACTED]_{len(sanitized_entries) + 1}"
-                    sanitized_entries[key_label] = int(raw_v)
-                per_field[key_str] = {
-                    "status": "out_of_range" if out_of_range else "valid_int_dict",
-                    "entry_count": len(val),
-                    "entries": sanitized_entries,
-                }
-        elif spec.kind == "object":
+        if spec.kind == "object":
             if not isinstance(val, Mapping):
-                type_errors.append(key_str)
-                per_field[key_str] = {"status": "invalid_type"}
+                error_buckets["type_errors"].append(key)
+                per_field[key] = {"status": "invalid_type"}
             elif spec.nested_schema is not None:
                 nested = _audit_object(
                     spec.nested_schema,
@@ -734,30 +758,36 @@ def _audit_object(
                     id_anonymizer=id_anonymizer,
                     known_fixture_ids=known_fixture_ids,
                 )
-                if nested["unknown_fields"]:
-                    unknown_fields.extend(
-                        f"{key_str}.{f}" for f in nested["unknown_fields"]
-                    )
+                unknown_fields.extend(
+                    f"{key}.{item}" for item in nested["unknown_fields"]
+                )
                 unknown_field_count += int(nested["unknown_field_count"])
-                if nested["type_errors"]:
-                    type_errors.extend(f"{key_str}.{f}" for f in nested["type_errors"])
-                if nested["enum_errors"]:
-                    enum_errors.extend(f"{key_str}.{f}" for f in nested["enum_errors"])
-                if nested["range_errors"]:
-                    range_errors.extend(
-                        f"{key_str}.{f}" for f in nested["range_errors"]
+                for err_key in _ERROR_BUCKET_KEYS:
+                    error_buckets[err_key].extend(
+                        f"{key}.{item}" for item in nested[err_key]
                     )
-                per_field[key_str] = {"status": "nested_object", **nested}
+                nested_valid = nested_valid and bool(nested["closed_set_valid"])
+                per_field[key] = {"status": "nested_object", **nested}
+            continue
+
+        audit_result = _audit_non_object_field(
+            spec,
+            val,
+            id_anonymizer=id_anonymizer,
+            known_fixture_ids=known_fixture_ids,
+        )
+        if audit_result is None:
+            continue
+        err_key, field_report = audit_result
+        if err_key is not None:
+            error_buckets[err_key].append(key)
+        per_field[key] = field_report
 
     missing_required = [
         k for k, spec in schema.items() if spec.required and k not in raw_args
     ]
-    closed_set_valid = not (
-        unknown_field_count
-        or missing_required
-        or type_errors
-        or enum_errors
-        or range_errors
+    closed_set_valid = nested_valid and not (
+        unknown_field_count or missing_required or any(error_buckets.values())
     )
     return {
         "closed_set_valid": closed_set_valid,
@@ -765,9 +795,9 @@ def _audit_object(
         "unknown_fields": unknown_fields,
         "unknown_field_count": unknown_field_count,
         "missing_required": missing_required,
-        "type_errors": type_errors,
-        "enum_errors": enum_errors,
-        "range_errors": range_errors,
+        "type_errors": error_buckets["type_errors"],
+        "enum_errors": error_buckets["enum_errors"],
+        "range_errors": error_buckets["range_errors"],
         "per_field": per_field,
     }
 
@@ -806,6 +836,12 @@ def audit_tool_arguments(
     return {"tool": safe_tool, **audited}
 
 
+def _filter_known_providers(providers: Sequence[str] | None) -> list[str] | None:
+    if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)):
+        return [p for p in providers if p in OFFLINE_FIXTURE_PROVIDERS]
+    return None
+
+
 def evaluate_platform_providers(
     *,
     requested_providers: Sequence[str] | None,
@@ -815,24 +851,9 @@ def evaluate_platform_providers(
     request_unmapped: bool = False,
 ) -> dict[str, Any]:
     """Evaluate real external platform `providers` independently from `skip_district_priority`."""
-    safe_req = (
-        [p for p in requested_providers if p in OFFLINE_FIXTURE_PROVIDERS]
-        if isinstance(requested_providers, Sequence)
-        and not isinstance(requested_providers, (str, bytes))
-        else None
-    )
-    safe_exec = (
-        [p for p in executed_providers if p in OFFLINE_FIXTURE_PROVIDERS]
-        if isinstance(executed_providers, Sequence)
-        and not isinstance(executed_providers, (str, bytes))
-        else None
-    )
-    safe_exp = (
-        [p for p in expected_providers if p in OFFLINE_FIXTURE_PROVIDERS]
-        if isinstance(expected_providers, Sequence)
-        and not isinstance(expected_providers, (str, bytes))
-        else None
-    )
+    safe_req = _filter_known_providers(requested_providers)
+    safe_exec = _filter_known_providers(executed_providers)
+    safe_exp = _filter_known_providers(expected_providers)
     safe_statuses = [
         {
             "provider": (
@@ -1021,6 +1042,39 @@ def _safe_search_item_ref(
     }
 
 
+def _sanitize_candidate_titles(
+    titles: Sequence[object] | None,
+) -> tuple[list[str], int]:
+    safe_titles: list[str] = []
+    redacted_count = 0
+    for title in titles or ():
+        val, status = sanitize_fixture_string(title, allowed=OFFLINE_FIXTURE_TITLES)
+        if status == "fixture_verified" and val is not None:
+            safe_titles.append(val)
+        else:
+            redacted_count += 1
+            safe_titles.append("[REDACTED]")
+    return safe_titles, redacted_count
+
+
+def _safe_search_item_refs(
+    items: Sequence[object] | None,
+    *,
+    id_anonymizer: IdAnonymizer,
+    known_fixture_ids: AbstractSet[str],
+) -> list[dict[str, Any]]:
+    return [
+        ref
+        for item in (items or ())
+        if (
+            ref := _safe_search_item_ref(
+                item, id_anonymizer=id_anonymizer, known_fixture_ids=known_fixture_ids
+            )
+        )
+        is not None
+    ]
+
+
 def analyze_candidate_sets(
     *,
     scope: str | None,
@@ -1038,57 +1092,19 @@ def analyze_candidate_sets(
 ) -> dict[str, Any]:
     """Analyze candidate match/pending/excluded sets and empty-set basis without guessing."""
     safe_scope = scope if scope in OFFLINE_FIXTURE_SCOPES else "unknown"
-    safe_matches: list[str] = []
-    redacted_match_titles = 0
-    for title in matches or ():
-        val, status = sanitize_fixture_string(title, allowed=OFFLINE_FIXTURE_TITLES)
-        if status == "fixture_verified" and val is not None:
-            safe_matches.append(val)
-        else:
-            redacted_match_titles += 1
-            safe_matches.append("[REDACTED]")
-
-    safe_pending: list[str] = []
-    redacted_pending_titles = 0
-    for title in pending or ():
-        val, status = sanitize_fixture_string(title, allowed=OFFLINE_FIXTURE_TITLES)
-        if status == "fixture_verified" and val is not None:
-            safe_pending.append(val)
-        else:
-            redacted_pending_titles += 1
-            safe_pending.append("[REDACTED]")
+    safe_matches, redacted_match_titles = _sanitize_candidate_titles(matches)
+    safe_pending, redacted_pending_titles = _sanitize_candidate_titles(pending)
 
     active_anon = id_anonymizer or IdAnonymizer(prefix="id_ref")
-    match_refs = [
-        ref
-        for item in (match_items or ())
-        if (
-            ref := _safe_search_item_ref(
-                item, id_anonymizer=active_anon, known_fixture_ids=known_fixture_ids
-            )
-        )
-        is not None
-    ]
-    pending_refs = [
-        ref
-        for item in (pending_items or ())
-        if (
-            ref := _safe_search_item_ref(
-                item, id_anonymizer=active_anon, known_fixture_ids=known_fixture_ids
-            )
-        )
-        is not None
-    ]
-    safe_excluded_items = [
-        ref
-        for item in (excluded_items or ())
-        if (
-            ref := _safe_search_item_ref(
-                item, id_anonymizer=active_anon, known_fixture_ids=known_fixture_ids
-            )
-        )
-        is not None
-    ]
+    match_refs = _safe_search_item_refs(
+        match_items, id_anonymizer=active_anon, known_fixture_ids=known_fixture_ids
+    )
+    pending_refs = _safe_search_item_refs(
+        pending_items, id_anonymizer=active_anon, known_fixture_ids=known_fixture_ids
+    )
+    safe_excluded_items = _safe_search_item_refs(
+        excluded_items, id_anonymizer=active_anon, known_fixture_ids=known_fixture_ids
+    )
     safe_exclude_ids: list[str] = []
     for raw_ex_id in exclude_ids_applied or ():
         ex_ref, _ = sanitize_anonymized_id(
@@ -1721,8 +1737,18 @@ ALLOWED_APPROVAL_STATUSES = frozenset(
 ALLOWED_FAILURE_STAGES = frozenset(
     {"config", "approval", "http", "timeout", "task", "execution", "judge"}
 )
+SIMULATOR_ERROR_CODES = frozenset(
+    {
+        "simulator_error",
+        "simulator_invalid_output",
+        "simulator_turn_limit_exceeded",
+        "simulator_incomplete_goals",
+        "simulator_budget_exceeded",
+    }
+)
 ALLOWED_ERROR_CODES = frozenset(
     {
+        *SIMULATOR_ERROR_CODES,
         "approval_required",
         "assessment_error",
         "auth_failed",

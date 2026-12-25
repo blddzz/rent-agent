@@ -68,7 +68,7 @@ class LegacyDatabaseError(RuntimeError):
         )
         super().__init__(
             f"检测到 V1 数据库特征{target_label}（{', '.join(markers)}），已拒绝写入且未修改或清空原库。"
-            f"{switch_hint}或切回 V1 正式入口 app.main:app。"
+            f"{switch_hint}或通过旧版入口 app.main:app 启动 V1。"
         )
 
 

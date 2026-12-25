@@ -1,9 +1,10 @@
 param(
-    [int]$BackendPort = 8081,
-    [int]$FrontendPort = 4173,
+    [ValidateRange(1, 65535)][int]$BackendPort = 8081,
+    [ValidateRange(1, 65535)][int]$FrontendPort = 4173,
     [ValidateSet('', 'sqlite', 'mysql')]
     [string]$DbBackend = '',
-    [switch]$OpenBrowser
+    [switch]$OpenBrowser,
+    [switch]$LegacyV1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,14 +47,26 @@ function Test-TcpPort([string]$HostName, [int]$Port) {
     }
 }
 
+$app = if ($LegacyV1) { 'app.main:app' } else { 'app.v2_main:app' }
+$page = if ($LegacyV1) { '/v1.html' } else { '/' }
+$status = if ($LegacyV1) { '/api/system/status' } else { '/api/v2/status' }
+$frontendUrl = "http://127.0.0.1:$FrontendPort$page"
+$backendUrl = "http://127.0.0.1:$BackendPort$status"
+if ($BackendPort -eq $FrontendPort -or (Test-TcpPort '127.0.0.1' $BackendPort) -or (Test-TcpPort '127.0.0.1' $FrontendPort)) {
+    throw "Ports $BackendPort and $FrontendPort must be distinct and free. Choose -BackendPort and -FrontendPort."
+}
+
 $dotEnv = Read-DotEnvMap $envFile
+$dbKey = if ($LegacyV1) { 'RENT_DB_BACKEND' } else { 'RENT_V2_DB_BACKEND' }
+$previousDbBackend = [Environment]::GetEnvironmentVariable($dbKey)
 $effectiveBackend = if ($DbBackend) {
     $DbBackend
-} elseif ($env:RENT_DB_BACKEND) {
-    $env:RENT_DB_BACKEND
-} elseif ($dotEnv.ContainsKey('RENT_DB_BACKEND') -and $dotEnv['RENT_DB_BACKEND']) {
-    $dotEnv['RENT_DB_BACKEND']
-} elseif ($dotEnv.ContainsKey('RENT_DB_PASSWORD') -and $dotEnv['RENT_DB_PASSWORD']) {
+} elseif ($previousDbBackend) {
+    $previousDbBackend
+} elseif ($dotEnv[$dbKey]) {
+    $dotEnv[$dbKey]
+} elseif ($LegacyV1 -and -not ($env:RENT_DB_SQLITE_PATH -or $dotEnv.ContainsKey('RENT_DB_SQLITE_PATH')) -and
+          ($env:RENT_DB_PASSWORD -or $dotEnv['RENT_DB_PASSWORD'])) {
     'mysql'
 } else {
     'sqlite'
@@ -66,7 +79,6 @@ if ($env:RENT_DB_PORT -match '^\d+$') {
     $mysqlPort = [int]$dotEnv['RENT_DB_PORT']
 }
 
-$previousDbBackend = $env:RENT_DB_BACKEND
 $previousApiTarget = $env:VITE_API_TARGET
 $mysqlProc = $null
 $backendProc = $null
@@ -74,11 +86,11 @@ $frontendProc = $null
 
 try {
     if ($DbBackend) {
-        $env:RENT_DB_BACKEND = $DbBackend
+        [Environment]::SetEnvironmentVariable($dbKey, $DbBackend)
     }
     $env:VITE_API_TARGET = "http://127.0.0.1:$BackendPort"
 
-    if ($effectiveBackend -eq 'mysql') {
+    if ($LegacyV1 -and $effectiveBackend -eq 'mysql') {
         if (Test-TcpPort '127.0.0.1' $mysqlPort) {
             Write-Host "Using running MySQL on 127.0.0.1:$mysqlPort." -ForegroundColor DarkCyan
         } elseif ((Test-Path $localMysqlDir) -and (Get-Command 'mysqld' -ErrorAction SilentlyContinue)) {
@@ -111,7 +123,7 @@ try {
 
     Write-Host "Starting rent-agent backend on http://127.0.0.1:$BackendPort ($effectiveBackend) ..." -ForegroundColor Cyan
     $backendProc = Start-Process -FilePath 'uv' `
-        -ArgumentList @('run', '--locked', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', "$BackendPort") `
+        -ArgumentList @('run', '--locked', 'uvicorn', $app, '--host', '127.0.0.1', '--port', "$BackendPort") `
         -WorkingDirectory $backendDir `
         -NoNewWindow `
         -PassThru
@@ -124,33 +136,34 @@ try {
         -PassThru
 
     Write-Host ""
-    Write-Host "rent-agent is running:" -ForegroundColor Green
-    Write-Host "  Frontend : http://127.0.0.1:$FrontendPort/" -ForegroundColor Green
-    Write-Host "  Backend  : http://127.0.0.1:$BackendPort/api/system/status" -ForegroundColor Green
+    Write-Host "rent-agent starting ($app)" -ForegroundColor Green
+    Write-Host "  Frontend : $frontendUrl" -ForegroundColor Green
+    Write-Host "  Backend  : $backendUrl" -ForegroundColor Green
     if ($mysqlProc) {
         Write-Host "  MySQL    : 127.0.0.1:$mysqlPort (.local\mysql)" -ForegroundColor Green
-    } elseif ($effectiveBackend -eq 'sqlite') {
-        Write-Host "  Storage  : SQLite (.local\rent_agent.db)" -ForegroundColor Green
     }
-    if ($OpenBrowser) {
-        Write-Host "Waiting for services to become ready before opening browser..." -ForegroundColor DarkCyan
-        for ($i = 0; $i -lt 40; $i++) {
-            if ($backendProc.HasExited -or $frontendProc.HasExited) { break }
-            if ((Test-TcpPort '127.0.0.1' $BackendPort) -and (Test-TcpPort '127.0.0.1' $FrontendPort)) {
-                Start-Process "http://127.0.0.1:$FrontendPort/"
-                break
-            }
-            Start-Sleep -Milliseconds 300
-        }
-    }
+    $waitingForBrowser = $OpenBrowser
+    $browserDeadline = [DateTime]::UtcNow.AddMinutes(2)
     Write-Host "Press Ctrl+C or close this window to stop all services." -ForegroundColor DarkGray
     while (-not $backendProc.HasExited -and -not $frontendProc.HasExited) {
+        if ($waitingForBrowser -and [DateTime]::UtcNow -ge $browserDeadline) {
+            Write-Warning "Still waiting for startup. Open $frontendUrl manually when ready."
+            $waitingForBrowser = $false
+        } elseif ($waitingForBrowser -and (Test-TcpPort '127.0.0.1' $BackendPort) -and (Test-TcpPort '127.0.0.1' $FrontendPort)) {
+            try {
+                Start-Process $frontendUrl
+            } catch {
+                Write-Warning "Could not open the browser. Open $frontendUrl manually."
+            }
+            $waitingForBrowser = $false
+        }
         if ($mysqlProc -and $mysqlProc.HasExited) {
-            Write-Host "Local MySQL exited unexpectedly (code $($mysqlProc.ExitCode))." -ForegroundColor Red
-            break
+            throw "Local MySQL exited unexpectedly (code $($mysqlProc.ExitCode))."
         }
         Start-Sleep -Milliseconds 400
     }
+    if ($backendProc.HasExited) { throw "Backend exited (code $($backendProc.ExitCode))." }
+    throw "Frontend exited (code $($frontendProc.ExitCode))."
 } finally {
     foreach ($proc in @($frontendProc, $backendProc)) {
         if ($proc -and -not $proc.HasExited) {
@@ -166,11 +179,7 @@ try {
             & taskkill.exe /T /F /PID $mysqlProc.Id 2>$null | Out-Null
         }
     }
-    if ($null -eq $previousDbBackend) {
-        Remove-Item Env:RENT_DB_BACKEND -ErrorAction SilentlyContinue
-    } else {
-        $env:RENT_DB_BACKEND = $previousDbBackend
-    }
+    [Environment]::SetEnvironmentVariable($dbKey, $previousDbBackend)
     if ($null -eq $previousApiTarget) {
         Remove-Item Env:VITE_API_TARGET -ErrorAction SilentlyContinue
     } else {

@@ -271,10 +271,38 @@ describe('V2 rental_knowledge tool result rendering', () => {
       createSSRApp({ render: () => h(MessageItem, { message: noModelMsg }) }),
     )
     const textNoModel = stripTags(htmlNoModel)
-    assert.ok(textNoModel.includes('仅本地检索'))
+    assert.ok(!textNoModel.includes('仅本地检索'))
+    assert.ok(textNoModel.includes('仅检索（未综合）'))
     assert.ok(textNoModel.includes('未配置对话模型，综合回答不可用'))
     assert.ok(textNoModel.includes('出租人不得无故扣押承租人押金。'))
     assert.ok(!htmlNoModel.includes('<pre'))
+
+    const mixedOnlineMsg = makeToolResultMessage({
+      tool_name: 'rental_knowledge',
+      query: '押金规定',
+      region: '杭州',
+      as_of: '2026-12-16',
+      synthesis_available: false,
+      synthesis_status: 'model_not_configured',
+      answer: null,
+      message: '未配置对话模型，综合回答不可用。',
+      insufficient: null,
+      citations: [],
+      evidence: [officialItem],
+      retrieval_mode: 'hybrid',
+      embedding_backend: 'mixed',
+      reranked: true,
+    })
+    const htmlMixed = await renderToString(
+      createSSRApp({
+        render: () => h(MessageItem, { message: mixedOnlineMsg }),
+      }),
+    )
+    const textMixed = stripTags(htmlMixed)
+    assert.ok(!textMixed.includes('仅本地检索'))
+    assert.ok(!textMixed.includes('SiliconFlow'))
+    assert.ok(textMixed.includes('混用向量（本地/在线）'))
+    assert.ok(textMixed.includes('已重排序'))
 
     const genErrMsg = makeToolResultMessage(
       {
@@ -584,7 +612,8 @@ describe('V2ConfigEvalPanel.vue and V2App.vue integration', () => {
     assert.match(html, /<dialog\b/)
     assert.ok(text.includes('模型与预算配置'))
     assert.ok(text.includes('评测报告'))
-    assert.ok(text.includes('只读'))
+    assert.ok(!text.includes('只读'))
+    assert.ok(text.includes('本机设置'))
   })
 
   it('wires V2KnowledgePanel and V2ConfigEvalPanel into V2App.vue for desktop, mobile, and workspace switching', async () => {

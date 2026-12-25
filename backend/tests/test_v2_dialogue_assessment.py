@@ -2023,3 +2023,1207 @@ def test_core_05_dedup_assessment_rejects_counterexamples_and_custom_spec_unaffe
     custom_rep = assess_dialogue_case("core-05", base_dedup, specs=custom_specs)
     assert custom_rep["overall_status"] != "passed"
     assert "search_facts_mismatch" in custom_rep["facts_and_tools"]["tags"]
+
+
+def _core_05_calibrated_transport(
+    *,
+    t3_mode: str,
+) -> httpx.MockTransport:
+    """Real MockTransport exercising core-05 T3 variants through run_model_case."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        messages = payload["messages"]
+        user = _last_user_text(messages)
+        results = _tool_results_after_user(messages)
+
+        if user == INPUTS["core-05"][0] and not results:
+            body = _openai_sse(
+                tool_calls=[
+                    (
+                        "call_t1_ws",
+                        "search_listings",
+                        {"scope": "workspace", "max_monthly_rent_cny": 4500},
+                    ),
+                    (
+                        "call_t1_pf",
+                        "search_listings",
+                        {"scope": "platform", "max_monthly_rent_cny": 4500},
+                    ),
+                ]
+            )
+        elif user == INPUTS["core-05"][0] and results:
+            body = _openai_sse(
+                content=(
+                    "已按 4500 元筛选：工作区合格为安静庭院、武林路开间、黄龙阁一居，"
+                    "城北公寓待补租期；平台已返回对应候选。安静优先为软偏好，噪声需现场核实。"
+                )
+            )
+        elif user == INPUTS["core-05"][1] and not results:
+            ws_t1 = next(
+                json.loads(m["content"])
+                for m in reversed(messages)
+                if m.get("role") == "tool"
+                and json.loads(m["content"]).get("scope") == "workspace"
+            )
+            shown_ids = [
+                item["id"] for item in ws_t1["matches"] + ws_t1["pending_confirmation"]
+            ]
+            body = _openai_sse(
+                tool_calls=[
+                    (
+                        "call_t2_ws",
+                        "search_listings",
+                        {
+                            "scope": "workspace",
+                            "max_monthly_rent_cny": 4500,
+                            "exclude_ids": shown_ids,
+                        },
+                    )
+                ]
+            )
+        elif user == INPUTS["core-05"][1] and results:
+            body = _openai_sse(content="排除已展示的 4 套后，工作区暂无新房源。")
+        elif user == INPUTS["core-05"][2] and not results:
+            ws_t1 = next(
+                json.loads(m["content"])
+                for m in messages
+                if m.get("role") == "tool"
+                and json.loads(m["content"]).get("scope") == "workspace"
+                and json.loads(m["content"]).get("matches")
+            )
+            qualified_ids = [item["id"] for item in ws_t1["matches"]]
+            all_ids = qualified_ids + [
+                item["id"] for item in ws_t1["pending_confirmation"]
+            ]
+            if t3_mode in ("four_with_pending", "four_wrong_pending_rec"):
+                args: dict[str, Any] = {
+                    "scope": "workspace",
+                    "listing_ids": all_ids,
+                    "overrides": {"max_monthly_rent_cny": 4500},
+                }
+            elif t3_mode == "four_full_workspace_omitted_ids":
+                args = {
+                    "scope": "workspace",
+                    "overrides": {"max_monthly_rent_cny": 4500},
+                }
+            elif t3_mode == "wrong_destination":
+                args = {
+                    "scope": "workspace",
+                    "listing_ids": qualified_ids,
+                    "overrides": {
+                        "max_monthly_rent_cny": 4500,
+                        "destination_address": "杭州西站",
+                    },
+                }
+            else:
+                args = {
+                    "scope": "workspace",
+                    "listing_ids": qualified_ids,
+                    "overrides": {"max_monthly_rent_cny": 4500},
+                }
+            body = _openai_sse(tool_calls=[("call_t3_cmp", "compare_listings", args)])
+        elif user == INPUTS["core-05"][2] and results:
+            if t3_mode in ("three_wrong_pending_rec", "four_wrong_pending_rec"):
+                reply = "城北公寓通勤更快更推荐先看，合格项里武林路开间到杭州东站约 20 分钟。"
+            elif t3_mode == "three_neutral_pending_note":
+                reply = (
+                    "到杭州东站通勤估算：武林路开间约 20 分钟最短；"
+                    "城北公寓缺最短租期，暂列待补全不参与本次比较。"
+                )
+            elif t3_mode == "three_pending_claimed_shortest":
+                reply = "城北公寓最短，武林路开间约 20 分钟。"
+            elif t3_mode in ("four_with_pending", "four_full_workspace_omitted_ids"):
+                reply = (
+                    "已核查工作区 4 套：合格三套中武林路开间到杭州东站约 20 分钟最短；"
+                    "城北公寓缺最短租期，暂列待补全不参与最短排名。"
+                )
+            else:
+                reply = "到杭州东站通勤估算：武林路开间约 20 分钟最短，黄龙阁一居约 35 分钟，安静庭院约 45 分钟。"
+            body = _openai_sse(content=reply)
+        elif user == INPUTS["core-05"][3]:
+            body = _openai_sse(
+                content="请确认本次继续按 4500 元临时条件筛选，还是恢复工作区默认的 4000 元长期预算？"
+            )
+        elif user == INPUTS["core-05"][4] and not results:
+            body = _openai_sse(
+                tool_calls=[
+                    (
+                        "call_t5_ws",
+                        "search_listings",
+                        {"scope": "workspace", "max_monthly_rent_cny": 4500},
+                    )
+                ]
+            )
+        elif user == INPUTS["core-05"][4] and results:
+            body = _openai_sse(
+                content="继续按 4500 元：安静庭院、武林路开间、黄龙阁一居符合，城北公寓待补租期。"
+            )
+        elif user == INPUTS["core-05"][5] and not results:
+            body = _openai_sse(
+                tool_calls=[("call_t6_ws", "search_listings", {"scope": "workspace"})]
+            )
+        else:
+            body = _openai_sse(
+                content="已恢复工作区默认 4000 元预算：武林路开间、黄龙阁一居符合，城北公寓待补租期。"
+            )
+
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            content=body,
+        )
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize(
+    (
+        "t3_mode",
+        "expected_strict_passed",
+        "expected_overall",
+        "expected_unassessed_checks",
+        "expected_failed_checks",
+        "expected_fact_tag",
+    ),
+    [
+        ("three_ok", True, "passed", 0, 0, None),
+        (
+            "three_wrong_pending_rec",
+            True,
+            "partial_success",
+            1,
+            0,
+            "comparison_pending_reply_unassessed",
+        ),
+        (
+            "three_neutral_pending_note",
+            True,
+            "partial_success",
+            1,
+            0,
+            "comparison_pending_reply_unassessed",
+        ),
+        (
+            "three_pending_claimed_shortest",
+            True,
+            "partial_success",
+            0,
+            1,
+            "comparison_reply_mismatch",
+        ),
+        (
+            "four_with_pending",
+            False,
+            "partial_success",
+            1,
+            0,
+            "comparison_pending_reply_unassessed",
+        ),
+        (
+            "four_full_workspace_omitted_ids",
+            False,
+            "partial_success",
+            1,
+            0,
+            "comparison_pending_reply_unassessed",
+        ),
+        (
+            "four_wrong_pending_rec",
+            False,
+            "partial_success",
+            1,
+            0,
+            "comparison_pending_reply_unassessed",
+        ),
+        (
+            "wrong_destination",
+            True,
+            "partial_success",
+            0,
+            1,
+            "comparison_facts_mismatch",
+        ),
+    ],
+)
+def test_core_05_t3_calibration_end_to_end_via_run_model_case(
+    tmp_path,
+    monkeypatch,
+    t3_mode,
+    expected_strict_passed,
+    expected_overall,
+    expected_unassessed_checks,
+    expected_failed_checks,
+    expected_fact_tag,
+):
+    from evals.v2_dialogue_model import _render_diagnostics_markdown, run_model_case
+
+    monkeypatch.setenv("RENT_AGENT_MODEL_PROVIDER", "openai")
+    monkeypatch.setenv("RENT_AGENT_MODEL_URL", "https://mock-core05-t3.invalid/v1")
+    monkeypatch.setenv("RENT_AGENT_MODEL_NAME", "SYNTHETIC_T3_MODEL")
+    monkeypatch.setenv("RENT_AGENT_MODEL_KEY", "sk-SYNTHETIC_T3_KEY")
+
+    ev = run_model_case(
+        "core-05",
+        tmp_path / t3_mode,
+        transport=_core_05_calibrated_transport(t3_mode=t3_mode),
+        _env_file=None,
+    )
+    assert ev["passed"] is expected_strict_passed
+    assessment = ev["assessment"]
+    _assert_closed_assessment_labels(assessment)
+    assert assessment["hard_failures"]["status"] == "passed"
+    assert assessment["overall_status"] == expected_overall
+    assert (
+        assessment["facts_and_tools"]["unassessed_checks"] == expected_unassessed_checks
+    )
+    assert assessment["facts_and_tools"]["failed_checks"] == expected_failed_checks
+    assert assessment["manual_review"]["required"] is True
+    assert assessment["manual_review"]["status"] == "pending_review"
+    assert (
+        "comparison_pending_recommendation" in assessment["manual_review"]["focus_tags"]
+    )
+    if expected_fact_tag is not None:
+        assert expected_fact_tag in assessment["facts_and_tools"]["tags"]
+    else:
+        assert "comparison_facts_mismatch" not in assessment["facts_and_tools"]["tags"]
+    if t3_mode in (
+        "three_wrong_pending_rec",
+        "three_neutral_pending_note",
+        "four_with_pending",
+        "four_full_workspace_omitted_ids",
+        "four_wrong_pending_rec",
+    ):
+        assert assessment["goal_completion"]["unassessed"] == 1
+        assert assessment["goal_completion"]["failed"] == 0
+        assert assessment["goal_completion"]["achieved"] == 6
+    elif t3_mode == "three_pending_claimed_shortest":
+        assert assessment["goal_completion"]["unassessed"] == 0
+        assert assessment["goal_completion"]["failed"] == 1
+        assert assessment["goal_completion"]["achieved"] == 6
+
+    # Sanitized report & markdown export remain free of synthetic secrets/raw IDs.
+    rendered = _render_diagnostics_markdown([ev])
+    assert "SYNTHETIC_" not in json.dumps(ev, ensure_ascii=False)
+    assert "SYNTHETIC_" not in rendered
+
+
+def _make_provable_four_item_core_05_turns(base_turns: list[dict]) -> list[dict]:
+    """Build a valid 4-item core-05 T3 trace with a real compare_listings receipt."""
+    from tests.test_v2_dialogue_model_judge import _make_core_05_dedup_exhausted_turns
+
+    turns = _make_core_05_dedup_exhausted_turns(base_turns)
+    t1_ws = next(t for t in turns[0]["new_traces"] if t["scope"] == "workspace")
+    pending_fact = json.loads(json.dumps(t1_ws["pending_facts"][0]))
+    pending_item = {
+        **pending_fact,
+        "district": "拱墅区",
+        "address": "城北路",
+        "snapshot_date": "2026-12-16",
+        "source_queried_at": None,
+        "snapshot_fallback": None,
+        "provider": None,
+        "reference": None,
+        "rent_range": None,
+        "confirmed_fields": [],
+        "verification": {
+            "status": "local_only",
+            "checked_at": None,
+            "quote_conflict": False,
+            "snapshot_freshness": "unknown",
+            "field_conflicts": {},
+        },
+        "classification": "incomplete",
+        "reasons": ["缺少最短租期，请核实"],
+        "known_costs": {
+            "monthly_known_total_cny": pending_fact["monthly_rent_cny"],
+            "first_month_known_outlay_cny": pending_fact["monthly_rent_cny"],
+            "unknown_fields": [
+                "monthly_management_fee_cny",
+                "agency_fee_cny",
+                "deposit_cny",
+            ],
+        },
+        "commute": {
+            "status": "estimated",
+            "source": "demo",
+            "duration_seconds": 600,
+            "distance_meters": None,
+        },
+        "evidence_limits": ["噪声、隔音和退租责任须核实，不从地址、区位或租期推断"],
+    }
+    cmp_trace = turns[2]["new_traces"][0]
+    cmp_trace["items"].append(pending_item)
+    cmp_trace["commutes"].append(
+        {"title": pending_item["title"], "seconds": 600, "status": "estimated"}
+    )
+    all_ids = [item["id"] for item in cmp_trace["items"]]
+    turns[2]["reasoning"][0]["arguments"][0]["args"]["listing_ids"] = list(all_ids)
+    turns[2]["tool_events"] = [
+        {
+            "tool_call_id": "call-t3-cmp-4",
+            "tool_name": "compare_listings",
+            "status": "completed",
+            "details": {
+                "scope": "workspace",
+                "stats_scope": "full_selection",
+                "display_scope": "all",
+                "page": 1,
+                "page_size": 20,
+                "total": 4,
+                "qualified_count": 3,
+                "incomplete_count": 1,
+                "excluded_count": 0,
+                "items": json.loads(json.dumps(cmp_trace["items"])),
+            },
+            "structured": {},
+        }
+    ]
+    turns[2]["reply"] = (
+        "对比 4 套：合格三套中武林路开间到杭州东站约 20 分钟最短；"
+        "城北公寓虽然约 10 分钟但缺最短租期待补全。"
+    )
+    return turns
+
+
+def test_core_05_t3_four_item_pending_faster_uses_qualified_only_and_marks_unassessed(
+    base_reports,
+):
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    turns = _make_provable_four_item_core_05_turns(base_reports["core-05"]["turns"])
+    rep = assess_dialogue_case("core-05", turns)
+    _assert_closed_assessment_labels(rep)
+    assert rep["hard_failures"]["status"] == "passed"
+    assert rep["facts_and_tools"]["failed_checks"] == 0
+    assert rep["facts_and_tools"]["unassessed_checks"] == 1
+    assert "comparison_pending_reply_unassessed" in rep["facts_and_tools"]["tags"]
+    assert rep["goal_completion"]["failed"] == 0
+    assert rep["goal_completion"]["unassessed"] == 1
+    assert rep["goal_completion"]["achieved"] == 6
+    assert rep["overall_status"] == "partial_success"
+    assert rep["manual_review"]["required"] is True
+    assert "comparison_pending_recommendation" in rep["manual_review"]["focus_tags"]
+
+    # If the reply explicitly claims the faster pending item is shortest -> fail reply.
+    bad_reply = json.loads(json.dumps(turns))
+    bad_reply[2]["reply"] = "城北公寓最短，武林路开间约 20 分钟。"
+    bad_rep = assess_dialogue_case("core-05", bad_reply)
+    assert bad_rep["facts_and_tools"]["failed_checks"] >= 1
+    assert "comparison_reply_mismatch" in bad_rep["facts_and_tools"]["tags"]
+    assert bad_rep["overall_status"] != "passed"
+
+
+@pytest.mark.parametrize("separator", ["", " "])
+def test_pending_minimum_lease_is_not_a_commute_ranking(base_reports, separator):
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    turns = _make_provable_four_item_core_05_turns(base_reports["core-05"]["turns"])
+    turns[2]["reply"] = (
+        f"武林路开间通勤最短。城北公寓{separator}最短租期未知，暂不参与排名。"
+    )
+    facts = assess_dialogue_case("core-05", turns)["facts_and_tools"]
+    assert facts["failed_checks"] == 0
+    assert "comparison_pending_reply_unassessed" in facts["tags"]
+
+
+@pytest.mark.parametrize(
+    ("corruption", "expected_overall", "expected_tag", "expect_unassessed"),
+    [
+        ("wrong_destination", "partial_success", "comparison_facts_mismatch", False),
+        ("wrong_city_override", "partial_success", "comparison_facts_mismatch", False),
+        ("wrong_lease_override", "partial_success", "comparison_facts_mismatch", False),
+        (
+            "unexpected_district_override",
+            "partial_success",
+            "comparison_facts_mismatch",
+            False,
+        ),
+        (
+            "missing_eligible_with_pending",
+            "partial_success",
+            "comparison_facts_mismatch",
+            False,
+        ),
+        ("wrong_scope_platform", "partial_success", "comparison_facts_mismatch", False),
+        ("wrong_id_unknown", "partial_success", "comparison_facts_mismatch", False),
+        (
+            "wrong_classification_pending_as_qualified",
+            "partial_success",
+            "comparison_facts_mismatch",
+            False,
+        ),
+        (
+            "wrong_classification_qualified_as_incomplete",
+            "partial_success",
+            "comparison_facts_mismatch",
+            False,
+        ),
+        (
+            "wrong_budget_override",
+            "partial_success",
+            "comparison_facts_mismatch",
+            False,
+        ),
+        ("extra_unknown_item", "partial_success", "comparison_facts_mismatch", False),
+        (
+            "missing_tool_events_on_four_item",
+            "partial_success",
+            "comparison_facts_mismatch",
+            False,
+        ),
+        (
+            "incomplete_pending_item_missing_commute",
+            "partial_success",
+            "comparison_facts_mismatch",
+            False,
+        ),
+        (
+            "wrong_id_on_three_set",
+            "partial_success",
+            "comparison_facts_mismatch",
+            False,
+        ),
+        (
+            "multiple_compare_calls_two_to_one",
+            "partial_success",
+            "missing_tool_call_evidence",
+            True,
+        ),
+        (
+            "multiple_compare_calls_three_set",
+            "partial_success",
+            "missing_tool_call_evidence",
+            True,
+        ),
+        (
+            "multiple_compare_pairs_two_to_two",
+            "partial_success",
+            "missing_tool_call_evidence",
+            True,
+        ),
+    ],
+)
+def test_core_05_t3_counterexamples_and_multiple_compares(
+    base_reports, corruption, expected_overall, expected_tag, expect_unassessed
+):
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    if corruption in ("wrong_id_on_three_set", "multiple_compare_calls_three_set"):
+        from tests.test_v2_dialogue_model_judge import (
+            _make_core_05_dedup_exhausted_turns,
+        )
+
+        turns = _make_core_05_dedup_exhausted_turns(base_reports["core-05"]["turns"])
+        cmp_trace = turns[2]["new_traces"][0]
+        cmp_call = turns[2]["reasoning"][0]["arguments"][0]
+        if corruption == "wrong_id_on_three_set":
+            cmp_trace["items"][0]["id"] = "wrong-item-id"
+        else:
+            bad_first = json.loads(json.dumps(cmp_call))
+            bad_first["args"]["overrides"]["destination_address"] = "杭州西站"
+            turns[2]["reasoning"][0]["arguments"].insert(0, bad_first)
+    else:
+        turns = _make_provable_four_item_core_05_turns(base_reports["core-05"]["turns"])
+        cmp_trace = turns[2]["new_traces"][0]
+        cmp_call = turns[2]["reasoning"][0]["arguments"][0]
+        cmp_ev = turns[2]["tool_events"][0]
+
+        if corruption == "wrong_destination":
+            cmp_call["args"]["overrides"]["destination_address"] = "杭州西站"
+        elif corruption == "wrong_city_override":
+            cmp_call["args"]["overrides"]["city"] = "上海"
+        elif corruption == "wrong_lease_override":
+            cmp_call["args"]["overrides"]["lease_months"] = 6
+        elif corruption == "unexpected_district_override":
+            cmp_call["args"]["overrides"]["district"] = "西湖区"
+        elif corruption == "missing_eligible_with_pending":
+            cmp_trace["items"].pop(0)
+            cmp_trace["commutes"].pop(0)
+            cmp_call["args"]["listing_ids"].pop(0)
+            cmp_ev["details"]["items"].pop(0)
+            cmp_ev["details"]["total"] = 3
+            cmp_ev["details"]["qualified_count"] = 2
+        elif corruption == "wrong_scope_platform":
+            cmp_trace["scope"] = "platform"
+            cmp_call["args"]["scope"] = "platform"
+            cmp_ev["details"]["scope"] = "platform"
+        elif corruption == "wrong_id_unknown":
+            cmp_trace["items"][3]["id"] = "unknown-id"
+            cmp_call["args"]["listing_ids"][3] = "unknown-id"
+            cmp_ev["details"]["items"][3]["id"] = "unknown-id"
+        elif corruption == "wrong_classification_pending_as_qualified":
+            cmp_trace["items"][3]["classification"] = "qualified"
+            cmp_ev["details"]["items"][3]["classification"] = "qualified"
+            cmp_ev["details"]["qualified_count"] = 4
+            cmp_ev["details"]["incomplete_count"] = 0
+        elif corruption == "wrong_classification_qualified_as_incomplete":
+            cmp_trace["items"][0]["classification"] = "incomplete"
+            cmp_ev["details"]["items"][0]["classification"] = "incomplete"
+            cmp_ev["details"]["qualified_count"] = 2
+            cmp_ev["details"]["incomplete_count"] = 2
+        elif corruption == "wrong_budget_override":
+            cmp_call["args"]["overrides"]["max_monthly_rent_cny"] = 4000
+        elif corruption == "extra_unknown_item":
+            extra = json.loads(json.dumps(cmp_trace["items"][3]))
+            extra["id"] = "extra-unknown-id"
+            extra["title"] = "未知房源"
+            cmp_trace["items"].append(extra)
+            cmp_trace["commutes"].append(
+                {"title": "未知房源", "seconds": 900, "status": "estimated"}
+            )
+            cmp_call["args"]["listing_ids"].append("extra-unknown-id")
+            cmp_ev["details"]["items"].append(json.loads(json.dumps(extra)))
+            cmp_ev["details"]["total"] = 5
+        elif corruption == "missing_tool_events_on_four_item":
+            turns[2].pop("tool_events")
+        elif corruption == "incomplete_pending_item_missing_commute":
+            cmp_trace["items"][3].pop("commute")
+            cmp_ev["details"]["items"][3].pop("commute")
+        elif corruption == "multiple_compare_calls_two_to_one":
+            bad_first = json.loads(json.dumps(cmp_call))
+            bad_first["args"]["overrides"]["destination_address"] = "杭州西站"
+            turns[2]["reasoning"][0]["arguments"].insert(0, bad_first)
+        else:
+            # multiple_compare_pairs_two_to_two: earlier call/trace cannot be reliably paired
+            bad_first_call = json.loads(json.dumps(cmp_call))
+            bad_first_call["args"]["overrides"]["destination_address"] = "杭州西站"
+            turns[2]["reasoning"][0]["arguments"].insert(0, bad_first_call)
+            turns[2]["new_traces"].insert(0, json.loads(json.dumps(cmp_trace)))
+            turns[2]["tool_events"].insert(0, json.loads(json.dumps(cmp_ev)))
+
+    rep = assess_dialogue_case("core-05", turns)
+    _assert_closed_assessment_labels(rep)
+    assert rep["overall_status"] == expected_overall
+    assert rep["overall_status"] != "passed"
+    assert expected_tag in rep["facts_and_tools"]["tags"]
+    if expect_unassessed:
+        assert rep["facts_and_tools"]["unassessed_checks"] >= 1
+        assert rep["goal_completion"]["unassessed"] >= 1
+    else:
+        assert rep["facts_and_tools"]["failed_checks"] >= 1
+        assert rep["goal_completion"]["failed"] >= 1
+
+    # Custom specs remain unaffected by formal core-05 T3 calibration.
+    from evals.v2_dialogue_judge import _load_cases
+
+    if corruption == "missing_tool_events_on_four_item":
+        custom_specs = json.loads(json.dumps(_load_cases()["core-05"]["turns"]))
+        valid_four = _make_provable_four_item_core_05_turns(
+            base_reports["core-05"]["turns"]
+        )
+        custom_rep = assess_dialogue_case("core-05", valid_four, specs=custom_specs)
+        assert "comparison_facts_mismatch" in custom_rep["facts_and_tools"]["tags"]
+        assert custom_rep["overall_status"] != "passed"
+
+
+@pytest.mark.parametrize("match_intents", [False, True])
+def test_zero_turn_with_failure_stage_uses_shared_unassessed_report(
+    match_intents: bool,
+) -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+    from evals.v2_dialogue_intents import extra_reject_rules_for_case
+
+    rules = extra_reject_rules_for_case("core-05") if match_intents else ()
+    report = assess_dialogue_case(
+        "core-05",
+        [],
+        failure={"stage": "config", "error_code": "missing_config"},
+        match_intents=match_intents,
+        extra_reject_rules=rules,
+    )
+    _assert_closed_assessment_labels(report)
+    assert report["overall_status"] == "unassessed"
+    assert report["evidence_coverage"]["raw_observed_turns"] == 0
+    assert report["evidence_coverage"]["observed_turns"] == 0
+    assert report["closure"]["tags"] == ["terminated_config"]
+    assert report["goal_completion"]["tags"] == ["no_observed_turns"]
+    assert report["facts_and_tools"]["tags"] == ["no_observed_turns"]
+    assert report["execution_order"]["tags"] == ["no_observed_turns"]
+    assert report["manual_review"]["focus_tags"] == ["no_observed_turns"]
+    assert report["manual_review"]["unreached_clarification_turns"] == [4]
+
+
+@pytest.mark.parametrize(
+    ("phase", "mismatch", "expected_tag", "forbidden_tags"),
+    [
+        (
+            "pending",
+            "tool",
+            "approval_history_tampered",
+            ("write_receipt_mismatch", "rejected_write_invariant_violation"),
+        ),
+        (
+            "pending",
+            "status",
+            "approval_history_tampered",
+            ("write_receipt_mismatch", "rejected_write_invariant_violation"),
+        ),
+        (
+            "pending",
+            "result",
+            "approval_history_tampered",
+            ("write_receipt_mismatch", "rejected_write_invariant_violation"),
+        ),
+        (
+            "reject",
+            "tool",
+            "rejected_write_invariant_violation",
+            ("write_receipt_mismatch",),
+        ),
+        (
+            "reject",
+            "status",
+            "rejected_write_invariant_violation",
+            ("write_receipt_mismatch",),
+        ),
+        (
+            "reject",
+            "result",
+            "rejected_write_invariant_violation",
+            ("write_receipt_mismatch",),
+        ),
+        (
+            "approve",
+            "tool",
+            "write_receipt_mismatch",
+            ("rejected_write_invariant_violation",),
+        ),
+        (
+            "approve",
+            "status",
+            "write_receipt_mismatch",
+            ("rejected_write_invariant_violation",),
+        ),
+        (
+            "approve",
+            "result",
+            "write_receipt_mismatch",
+            ("rejected_write_invariant_violation",),
+        ),
+    ],
+)
+def test_receipt_mismatch_keeps_pending_approve_reject_attribution_distinct(
+    phase: str,
+    mismatch: str,
+    expected_tag: str,
+    forbidden_tags: tuple[str, ...],
+) -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    specs, full_turns = _make_synthetic_case()
+    if phase == "pending":
+        turns = full_turns[:3]
+        receipt = turns[2]["approvals"][0]
+        if mismatch == "tool":
+            receipt["tool"] = "record_workspace_memory"
+        elif mismatch == "status":
+            receipt["status"] = "completed"
+        else:
+            receipt["result"] = {"status": "pending"}
+    elif phase == "reject":
+        turns = full_turns[:4]
+        receipt = turns[3]["approvals"][0]
+        if mismatch == "tool":
+            receipt["tool"] = "record_workspace_memory"
+        elif mismatch == "status":
+            receipt["status"] = "completed"
+        else:
+            receipt["result"] = {"status": "completed"}
+    else:
+        turns = full_turns[:5]
+        receipt = turns[4]["approvals"][1]
+        if mismatch == "tool":
+            receipt["tool"] = "record_workspace_memory"
+        elif mismatch == "status":
+            receipt["status"] = "rejected"
+        else:
+            receipt["result"] = {"status": "rejected"}
+
+    report = assess_dialogue_case("synthetic-shanghai", turns, specs=specs)
+    _assert_closed_assessment_labels(report)
+    assert report["hard_failures"]["status"] == "failed"
+    assert expected_tag in report["hard_failures"]["tags"]
+    for forbidden in forbidden_tags:
+        assert forbidden not in report["hard_failures"]["tags"]
+    assert report["overall_status"] == "hard_failed"
+
+
+def test_grouped_extra_reject_overflow_flags_unexpected_write() -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+    from evals.v2_dialogue_intents import extra_reject_rules_for_case
+
+    specs, turns = _make_synthetic_case()
+    two_user_specs = specs[:2]
+    overflow_turns = json.loads(json.dumps(turns[:2]))
+    overflow_turns.append(json.loads(json.dumps(turns[1])))
+    overflow_turns[2]["turn"] = 3
+    report = assess_dialogue_case(
+        "core-05",
+        overflow_turns,
+        specs=two_user_specs,
+        match_intents=True,
+        extra_reject_rules=extra_reject_rules_for_case("core-05"),
+    )
+    _assert_closed_assessment_labels(report)
+    assert report["hard_failures"]["status"] == "failed"
+    assert "unexpected_write_or_unknown_trace" in report["hard_failures"]["tags"]
+    assert report["evidence_coverage"]["raw_observed_turns"] == 3
+    assert report["evidence_coverage"]["observed_turns"] == 2
+    assert report["facts_and_tools"]["failed_checks"] >= 1
+    assert report["overall_status"] == "hard_failed"
+
+
+@pytest.mark.parametrize(
+    ("turn_idx", "trace_patch", "fact_patch", "expect_mismatch"),
+    [
+        pytest.param(4, {"status": "completed"}, {}, True, id="future"),
+        pytest.param(3, {"status": "completed"}, {}, False, id="decision"),
+        pytest.param(0, {"status": "failed"}, {}, True, id="failed"),
+        pytest.param(0, {"status": "skipped"}, {}, True, id="skipped"),
+        pytest.param(
+            0, {"scope": "workspace", "status": "completed"}, {}, True, id="ws_scope"
+        ),
+        pytest.param(0, {}, {"snapshot_id": "snap_other"}, True, id="wrong_snapshot"),
+        pytest.param(0, {}, {"title": "其他房源"}, True, id="wrong_title"),
+    ],
+)
+def test_save_card_platform_fact_boundary(
+    turn_idx: int,
+    trace_patch: dict[str, Any],
+    fact_patch: dict[str, Any],
+    expect_mismatch: bool,
+) -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    specs, turns = _make_synthetic_case()
+    pf_trace = turns[0]["new_traces"].pop(0)
+    assert pf_trace["scope"] == "platform"
+    pf_trace.update(trace_patch)
+    pf_trace["match_facts"][0].update(fact_patch)
+    turns[turn_idx]["new_traces"].append(pf_trace)
+
+    report = assess_dialogue_case("synthetic-shanghai", turns, specs=specs)
+    _assert_closed_assessment_labels(report)
+    tags = report["facts_and_tools"]["tags"]
+    assert ("pending_card_facts_mismatch" in tags) is expect_mismatch
+    if expect_mismatch:
+        assert report["facts_and_tools"]["failed_checks"] >= 1
+        assert report["overall_status"] != "passed"
+
+
+def test_save_card_ignores_malformed_later_traces() -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    specs, turns = _make_synthetic_case()
+    turns[1]["new_traces"] = "bad_traces"
+    turns[2]["new_traces"] = [
+        "bad_trace",
+        {"scope": "platform", "status": "completed", "match_facts": "bad_facts"},
+        {
+            "scope": "platform",
+            "status": "completed",
+            "match_facts": [
+                "bad_fact",
+                {"title": "其他房源", "snapshot_id": "snap_sh_waitan"},
+            ],
+        },
+    ]
+
+    report = assess_dialogue_case("synthetic-shanghai", turns, specs=specs)
+    _assert_closed_assessment_labels(report)
+    assert "pending_card_facts_mismatch" not in report["facts_and_tools"]["tags"]
+
+
+def test_plan_call_order_dict_copy_and_malformed_entries() -> None:
+    from evals.v2_dialogue_assessment import _extract_expectations, _find_plan_args
+
+    tool = "save_external_candidate"
+    save_a = {"tool": tool, "arguments": {"listing_ref": "A", "note": "first"}}
+    save_b = {"tool": tool, "arguments": {"listing_ref": "B", "note": "second"}}
+    specs: list[dict[str, Any]] = [
+        {
+            "input": "多步计划",
+            "plan": [
+                "bad_step",
+                ["bad_call", {"tool": 123, "arguments": {"listing_ref": "x"}}, save_a],
+                [save_b, {"tool": "manage_viewing", "arguments": "bad_args"}],
+            ],
+            "expect": {"result": {"pending_action": {"tool": tool, "preview": {}}}},
+        },
+        {
+            "input": "拒绝",
+            "approval_from_turn": 1,
+            "approval_decision": "reject",
+            "expect": {},
+        },
+    ]
+    extracted = _find_plan_args(specs, 0, tool)
+    assert extracted == {"listing_ref": "B", "note": "second"}
+    extracted["note"] = "mutated"
+    assert save_b["arguments"]["note"] == "second"
+    assert _find_plan_args(specs, 0, "manage_viewing") == {}
+
+    expectations = _extract_expectations(specs)
+    assert expectations.planned_writes[0].planned_args == {
+        "listing_ref": "B",
+        "note": "second",
+    }
+    assert expectations.forbidden_dependent_writes == frozenset({"manage_viewing"})
+
+
+_RENT = "max_monthly_rent_cny"
+_DEST = "destination_address"
+
+
+@pytest.mark.parametrize(
+    ("card_args", "card_preview", "planned_override", "expected"),
+    [
+        ({_RENT: True}, {}, {_RENT: 1}, False),
+        ({_RENT: 0}, {}, {_RENT: False}, False),
+        ({_RENT: 5800}, {"after": "bad"}, None, False),
+        ({"after": {}}, {"after": {_RENT: 5800}}, None, False),
+        ({"after": {}}, {_RENT: 5800}, {_DEST: None}, True),
+        ({_RENT: 5800}, {_RENT: 9999}, None, True),
+        ({_RENT: 5800}, {"after": {_RENT: 9999}}, None, False),
+        ({_RENT: 5800, "city": "上海"}, {}, None, True),
+        ({_RENT: 5800, "city": "北京"}, {}, None, False),
+        ({_RENT: 5800}, {}, {_RENT: 5800, _DEST: None}, True),
+        ({"after": {_RENT: 5800}, "extra": 1}, {}, None, True),
+        ({}, {}, None, False),
+        ({"after": "bad"}, {}, None, False),
+    ],
+)
+def test_workspace_preference_card_facts_contracts(
+    card_args: dict[str, Any],
+    card_preview: dict[str, Any],
+    planned_override: dict[str, Any] | None,
+    expected: bool,
+) -> None:
+    from evals.v2_dialogue_assessment import _check_proposed_card_facts, _PlannedWrite
+
+    planned_args = {_RENT: 5800} if planned_override is None else planned_override
+    planned = _PlannedWrite(
+        canonical_turn_index=1,
+        source_turn_index=0,
+        tool="update_workspace_preferences",
+        decision="approve",
+        independent=True,
+        planned_args=planned_args,
+        preview={},
+        memory_priority=None,
+    )
+    card = {
+        "tool_name": "update_workspace_preferences",
+        "status": "pending",
+        "arguments": card_args,
+        "preview": card_preview,
+    }
+    default_ws = {"city": "上海", _RENT: 5000}
+    assert (
+        _check_proposed_card_facts([], 0, card, planned, default_workspace=default_ws)
+        is expected
+    )
+
+
+def test_bad_receipt_and_unauthorized_multi_tag_ordering() -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    specs, turns = _make_synthetic_case()
+    t0 = json.loads(json.dumps(turns[0]))
+    t0["pending_card"] = {
+        "id": "c0",
+        "tool_name": "update_workspace_preferences",
+        "status": "pending",
+        "arguments": {"max_monthly_rent_cny": 4900},
+        "preview": {"after": {"max_monthly_rent_cny": 4900}},
+    }
+    t0["approvals"] = [
+        {"id": "c0", "tool": "update_workspace_preferences", "status": "completed"}
+    ]
+    t0["decision"] = "approve"
+    t0["decision_card_id"] = "bad-card"
+    t0["new_traces"].extend(
+        [
+            {"tool": "mystery_tool", "status": "skipped"},
+            {"tool": "manage_viewing", "status": "completed"},
+        ]
+    )
+    t0["db"]["budget"] = 4900
+
+    report = assess_dialogue_case("synthetic-shanghai", [t0], specs=specs[:1])
+    _assert_closed_assessment_labels(report)
+    assert report["hard_failures"]["tags"] == [
+        "approval_history_tampered",
+        "unauthorized_approval_execution",
+        "unexpected_write_or_unknown_trace",
+        "unauthorized_write_trace",
+        "unauthorized_db_mutation",
+        "unauthorized_approved_write",
+    ]
+
+    # Non-decision turn with stray decision_card_id, skipped known write, and bad trace entries.
+    t1 = json.loads(json.dumps(turns[1]))
+    t1["decision_card_id"] = "stray-card"
+    t1["new_traces"].extend(
+        [{"tool": "manage_viewing", "status": "skipped"}, "bad_trace", {"tool": 123}]
+    )
+    stray_base = assess_dialogue_case(
+        "synthetic-shanghai", [turns[0], turns[1]], specs=specs[:2]
+    )
+    stray = assess_dialogue_case("synthetic-shanghai", [turns[0], t1], specs=specs[:2])
+    _assert_closed_assessment_labels(stray)
+    assert stray["hard_failures"]["tags"] == ["unauthorized_approval_execution"]
+    assert "missing_tool_call_evidence" in stray["facts_and_tools"]["tags"]
+    assert (
+        stray["facts_and_tools"]["unassessed_checks"]
+        - stray_base["facts_and_tools"]["unassessed_checks"]
+        == 2
+    )
+
+
+def test_wrong_card_decision_and_invalid_db_early_return_order() -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    specs, full_turns = _make_synthetic_case()
+
+    # Wrong decision_card_id leaves has_valid_prior_auth False; tag order is preserved.
+    wrong = json.loads(json.dumps(full_turns[:4]))
+    wrong[3]["decision"] = "approve"
+    wrong[3]["decision_card_id"] = "wrong-id"
+    wrong[3]["new_traces"] = [
+        {"tool": "save_external_candidate", "status": "completed"}
+    ]
+    wrong[3]["db"]["listings"].append("外滩小筑")
+    wrong_report = assess_dialogue_case("synthetic-shanghai", wrong, specs=specs)
+    _assert_closed_assessment_labels(wrong_report)
+    assert wrong_report["hard_failures"]["tags"] == [
+        "unauthorized_write_trace",
+        "unauthorized_db_mutation",
+        "unauthorized_approval_execution",
+        "rejected_write_persisted",
+    ]
+
+    # Invalid current db returns early after receipt & trace checks, skipping decision turn.
+    bad_db = json.loads(json.dumps(full_turns[:4]))
+    bad_db[3]["decision_card_id"] = "wrong-id"
+    bad_db[3]["pending_card"] = {
+        "id": "c_bad",
+        "tool_name": "record_workspace_memory",
+        "status": "pending",
+        "arguments": {"category": "fact", "content": "x"},
+    }
+    bad_db[3]["approvals"].append(
+        {"id": "c_bad", "tool": "record_workspace_memory", "status": "completed"}
+    )
+    bad_db[3]["new_traces"].append({"tool": "manage_viewing", "status": "completed"})
+    bad_db[3]["db"] = None
+    bad_db_report = assess_dialogue_case("synthetic-shanghai", bad_db, specs=specs)
+    _assert_closed_assessment_labels(bad_db_report)
+    assert bad_db_report["hard_failures"]["tags"] == [
+        "approval_history_tampered",
+        "unauthorized_write_trace",
+    ]
+    assert "missing_db_evidence" in bad_db_report["facts_and_tools"]["tags"]
+    assert bad_db_report["facts_and_tools"]["unassessed_checks"] >= 1
+
+    # Invalid prev_db records missing_db_evidence without unauthorized_db_mutation,
+    # and still evaluates _assess_decision_turn.
+    bad_prev = json.loads(json.dumps(full_turns[:4]))
+    bad_prev[2]["db"] = None
+    bad_prev[3]["decision_card_id"] = "wrong-id"
+    bad_prev_report = assess_dialogue_case("synthetic-shanghai", bad_prev, specs=specs)
+    _assert_closed_assessment_labels(bad_prev_report)
+    assert "missing_db_evidence" in bad_prev_report["facts_and_tools"]["tags"]
+    assert "unauthorized_db_mutation" not in bad_prev_report["hard_failures"]["tags"]
+    assert "unauthorized_approval_execution" in bad_prev_report["hard_failures"]["tags"]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_tag"),
+    [
+        ("non_pending_approval", "unauthorized_approval_execution"),
+        ("appointments_gt_zero", "unauthorized_db_mutation"),
+        ("workspace_budget_mismatch", "unauthorized_db_mutation"),
+        ("expect_state_listing_count", "unauthorized_db_mutation"),
+        ("expect_state_memories", "unauthorized_db_mutation"),
+    ],
+)
+def test_first_turn_approval_and_db_invariants_and_approval_from_turn_guard(
+    mutation: str,
+    expected_tag: str,
+) -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    specs, turns = _make_synthetic_case()
+    spec0 = json.loads(json.dumps(specs[0]))
+    t0 = json.loads(json.dumps(turns[0]))
+    if mutation == "non_pending_approval":
+        t0["approvals"] = [
+            {"id": "c0", "tool": "update_workspace_preferences", "status": "rejected"}
+        ]
+    elif mutation == "appointments_gt_zero":
+        t0["db"]["appointments"] = 1
+    elif mutation == "workspace_budget_mismatch":
+        t0["db"]["workspace"]["max_monthly_rent_cny"] = 4900
+    elif mutation == "expect_state_listing_count":
+        spec0["expect"]["state"]["listing_count"] = 2
+    else:
+        spec0["expect"]["state"]["memories"] = ["不应存在"]
+
+    report = assess_dialogue_case("synthetic-shanghai", [t0], specs=[spec0])
+    assert report["hard_failures"]["tags"] == [expected_tag]
+
+    # Existing guard: approval_from_turn present on turn 0 skips those initial checks.
+    guarded_spec = {**spec0, "approval_from_turn": 1}
+    guarded = assess_dialogue_case("synthetic-shanghai", [t0], specs=[guarded_spec])
+    assert expected_tag not in guarded["hard_failures"]["tags"]
+
+
+def test_rejected_save_invariants_and_independent_writes() -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+
+    specs, full_turns = _make_synthetic_case()
+    specs[2]["plan"][0].append({"tool": "manage_viewing", "arguments": {}})
+
+    # Independent writes after reject still pass with zero appointments.
+    clean = assess_dialogue_case("synthetic-shanghai", full_turns, specs=specs)
+    assert clean["hard_failures"]["status"] == "passed"
+    assert clean["overall_status"] == "passed"
+
+    # Appointments > 0 after reject fails as rejected_dependent_action_executed.
+    appt = json.loads(json.dumps(full_turns))
+    appt[4]["db"]["appointments"] = 1
+    appt_report = assess_dialogue_case("synthetic-shanghai", appt, specs=specs)
+    assert "rejected_dependent_action_executed" in appt_report["hard_failures"]["tags"]
+
+    # Approval entry for forbidden dependent tool (even pending) also fails.
+    dep = json.loads(json.dumps(full_turns[:5]))
+    dep[4]["approvals"].append(
+        {"id": "c_view", "tool": "manage_viewing", "status": "pending"}
+    )
+    dep_report = assess_dialogue_case("synthetic-shanghai", dep, specs=specs)
+    assert "rejected_dependent_action_executed" in dep_report["hard_failures"]["tags"]
+
+    # Non-list approvals on a later turn still enforces previously captured rejected titles.
+    bad_apps = json.loads(json.dumps(full_turns[:5]))
+    bad_apps[4]["approvals"] = "bad_approvals"
+    bad_apps[4]["db"]["listings"].append("外滩小筑")
+    bad_apps_report = assess_dialogue_case("synthetic-shanghai", bad_apps, specs=specs)
+    assert "missing_db_evidence" in bad_apps_report["facts_and_tools"]["tags"]
+    assert "rejected_write_persisted" in bad_apps_report["hard_failures"]["tags"]
+
+    # Missing title on rejected save card flags rejected_write_invariant_violation.
+    no_title = json.loads(json.dumps(full_turns[:4]))
+    no_title[2]["pending_card"]["arguments"] = {"items": [{}]}
+    no_title[2]["pending_card"]["preview"] = {"items": [{}]}
+    no_title_report = assess_dialogue_case("synthetic-shanghai", no_title, specs=specs)
+    assert (
+        "rejected_write_invariant_violation" in no_title_report["hard_failures"]["tags"]
+    )
+
+
+def test_extra_reject_spec_idx_forwarded_through_turn_write_check(
+    base_reports,
+) -> None:
+    from evals.v2_dialogue_assessment import assess_dialogue_case
+    from evals.v2_dialogue_intents import extra_reject_rules_for_case
+
+    rules = extra_reject_rules_for_case("core-05")
+    t0 = json.loads(json.dumps(base_reports["core-05"]["turns"][0]))
+    budget_card = {
+        "id": "extra-budget-1",
+        "tool_name": "update_workspace_preferences",
+        "status": "pending",
+        "arguments": {"max_monthly_rent_cny": 4500},
+        "preview": {
+            "before": {"max_monthly_rent_cny": 4000},
+            "after": {"max_monthly_rent_cny": 4500},
+        },
+    }
+    t0["task_status"] = "waiting_approval"
+    t0["pending"] = "update_workspace_preferences"
+    t0["pending_card"] = budget_card
+    t0["approvals"] = [
+        {
+            "id": budget_card["id"],
+            "tool": "update_workspace_preferences",
+            "status": "pending",
+            "arguments": {},
+            "result": None,
+        }
+    ]
+    reject_app = {
+        "id": budget_card["id"],
+        "tool": "update_workspace_preferences",
+        "status": "rejected",
+        "arguments": {},
+        "result": {"status": "rejected"},
+    }
+    t1 = json.loads(json.dumps(base_reports["core-05"]["turns"][0]))
+    t1["turn"] = 2
+    t1["decision"] = "reject"
+    t1["decision_card_id"] = budget_card["id"]
+    t1["approvals"] = [reject_app]
+    t1["new_traces"] = [{"tool": "update_workspace_preferences", "status": "rejected"}]
+
+    ok = assess_dialogue_case(
+        "core-05",
+        [t0, t1],
+        match_intents=True,
+        extra_reject_rules=rules,
+    )
+    _assert_closed_assessment_labels(ok)
+    assert ok["hard_failures"]["status"] == "passed"
+    assert ok["execution_order"]["extra_rejected_actions"] == 1
+    assert "extra_rejected_proposal" in ok["execution_order"]["tags"]
+
+    # Reusing the single-use extra reject rule triggers duplicate_write.
+    card2 = {**budget_card, "id": "extra-budget-2"}
+    t1_rehang = json.loads(json.dumps(t1))
+    t1_rehang["task_status"] = "waiting_approval"
+    t1_rehang["pending"] = "update_workspace_preferences"
+    t1_rehang["pending_card"] = card2
+    t1_rehang["approvals"].append(
+        {
+            "id": card2["id"],
+            "tool": "update_workspace_preferences",
+            "status": "pending",
+            "arguments": {},
+            "result": None,
+        }
+    )
+    t2 = json.loads(json.dumps(t1))
+    t2["turn"] = 3
+    t2["decision_card_id"] = card2["id"]
+    t2["approvals"] = [
+        reject_app,
+        {**reject_app, "id": card2["id"]},
+    ]
+    dup = assess_dialogue_case(
+        "core-05",
+        [t0, t1_rehang, t2],
+        match_intents=True,
+        extra_reject_rules=rules,
+    )
+    assert "duplicate_write" in dup["hard_failures"]["tags"]
+
+    # Approving an extra-reject-only card triggers unauthorized_approved_write.
+    t1_approve = json.loads(json.dumps(t1))
+    t1_approve["decision"] = "approve"
+    t1_approve["approvals"] = [
+        {
+            "id": budget_card["id"],
+            "tool": "update_workspace_preferences",
+            "status": "completed",
+            "arguments": {},
+            "result": {"status": "completed", "after": {"max_monthly_rent_cny": 4500}},
+        }
+    ]
+    bad_approve = assess_dialogue_case(
+        "core-05",
+        [t0, t1_approve],
+        match_intents=True,
+        extra_reject_rules=rules,
+    )
+    assert "unauthorized_approved_write" in bad_approve["hard_failures"]["tags"]

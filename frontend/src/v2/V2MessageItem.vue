@@ -163,7 +163,7 @@ const knowledgeBadgeInfo = computed(() => {
     return { cls: 'badge-error', label: '综合生成失败' }
   }
   if (view.result.synthesis_status === 'model_not_configured') {
-    return { cls: 'badge-warning', label: '仅本地检索' }
+    return { cls: 'badge-warning', label: '仅检索（未综合）' }
   }
   if (view.result.synthesis_status === 'no_evidence') {
     return { cls: '', label: '无证据' }

@@ -33,7 +33,7 @@ from app.llm import (
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 RENTAL_MODEL_CONFIG_HINT = (
-    "未配置对话模型：请在后端配置对话模型提供商与密钥后重试。"
+    "未配置对话模型，请在「模型配置与评测报告」中设置对话模型，保存后重启后端。"
     "工作区、房源、日程、记忆、技能与文档功能不受影响。"
 )
 

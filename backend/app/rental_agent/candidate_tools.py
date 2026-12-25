@@ -180,30 +180,24 @@ def register_candidate_compare_tool(
                         cur, context.scope_id, context.session_id
                     )
                     assert args.snapshot_ids is not None
-                    records = []
-                    lookup_ids = set()
-                    for sid in args.snapshot_ids:
-                        rec = _validate_complete_snapshot(
+                    records = [
+                        _validate_complete_snapshot(
                             context.scope_id, sid, snapshots[sid]
+                        ).model_copy(update={"id": sid})
+                        for sid in args.snapshot_ids
+                    ]
+                    # Reuse source_identity with validated ExternalSource metadata only.
+                    saved_keys = {
+                        key
+                        for source in listings.read_external_sources(
+                            cur, workspace_id=context.scope_id
                         )
-                        source = rec.external_source
-                        assert source is not None
-                        # Older default-workspace imports retain their original IDs.
-                        lookup_ids.add(rec.id)
-                        lookup_ids.add(
-                            listings.workspace_external_id(
-                                context.scope_id,
-                                source.provider,
-                                source.reference,
-                                str(source.url),
+                        if (
+                            key := source_identity(
+                                listings.Listing.model_construct(external_source=source)
                             )
                         )
-                        records.append(rec.model_copy(update={"id": sid}))
-                    saved_keys = {
-                        source_identity(saved)
-                        for saved in listings.read_listings(
-                            cur, sorted(lookup_ids), workspace_id=context.scope_id
-                        )
+                        is not None
                     }
                 already_in_workspace_ids = [
                     rec.id for rec in records if source_identity(rec) in saved_keys

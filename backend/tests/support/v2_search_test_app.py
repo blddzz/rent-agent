@@ -189,6 +189,6 @@ def create_search_test_app(
             keepalive_seconds=keepalive_seconds,
         )
     )
-    app.include_router(listings.router)
+    app.include_router(listings.shared_router)
     app.include_router(viewings.router)
     return app

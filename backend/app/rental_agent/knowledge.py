@@ -67,6 +67,10 @@ NO_MODEL_SYNTHESIS_MESSAGE = (
 NO_MODEL_EMPTY_MESSAGE = (
     "未配置对话模型，综合回答不可用；且本地资料中未检索到相关证据片段。"
 )
+NO_MODEL_ONLINE_SYNTHESIS_MESSAGE = "未配置对话模型，综合回答不可用。以下为本次检索到的相关证据片段（含在线向量服务结果），请核对来源原文。"
+NO_MODEL_ONLINE_EMPTY_MESSAGE = (
+    "未配置对话模型，综合回答不可用；且本次检索未找到相关证据片段。"
+)
 _JSON_FENCE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```$", re.DOTALL | re.IGNORECASE)
 _DEFAULT_MAX_OUTPUT_TOKENS = 1024
 
@@ -248,6 +252,23 @@ def generate_evidence_answer(
     return answer
 
 
+def _sanitize_v2_probe_result(
+    client: EmbeddingClient, result: RagProbeResult
+) -> RagProbeResult:
+    if result.provider == "siliconflow":
+        return result.model_copy(
+            update={"message": result.message.replace("SiliconFlow ", "在线")}
+        )
+    if "RENT_RAG_EMBEDDING_PROVIDER" in result.message:
+        message = (
+            "当前使用本地向量检索。"
+            if client.settings.embedding_provider == "local"
+            else "尚未配置在线向量服务密钥，使用本地向量检索。"
+        )
+        return result.model_copy(update={"message": message})
+    return result
+
+
 class V2KnowledgeService:
     """Isolated V2 knowledge base, workspace document vector port, and RAG service."""
 
@@ -258,8 +279,9 @@ class V2KnowledgeService:
         chroma_path: Path | None = None,
         corpus_path: Path | None = None,
         embedding_client: EmbeddingClient | None = None,
+        embedding_client_provider: Callable[[], EmbeddingClient] | None = None,
         model_provider: ModelProvider | None = None,
-        allow_online_embeddings: bool = True,
+        allow_online_embeddings: bool | None = True,
         as_of_provider: Callable[[], date] | None = None,
         model_config_hint: str = RENTAL_MODEL_CONFIG_HINT,
     ) -> None:
@@ -274,6 +296,7 @@ class V2KnowledgeService:
             else corpus_path.expanduser().resolve()
         )
         self._embedding_client = embedding_client
+        self._embedding_client_provider = embedding_client_provider
         self._model_provider = model_provider
         self._allow_online_embeddings = allow_online_embeddings
         self._as_of_provider = as_of_provider or _today_beijing
@@ -289,7 +312,17 @@ class V2KnowledgeService:
 
     @property
     def embedding_client(self) -> EmbeddingClient:
+        if self._embedding_client_provider is not None:
+            return self._embedding_client_provider()
         return self._embedding_client or get_embedding_client()
+
+    def _effective_allow_online(self, client: EmbeddingClient) -> bool:
+        if self._allow_online_embeddings is not None:
+            return self._allow_online_embeddings
+        return (
+            client.settings.embedding_provider != "local"
+            and client.settings.embedding_api_key is not None
+        )
 
     @property
     def model_provider(self) -> ModelProvider | None:
@@ -312,7 +345,7 @@ class V2KnowledgeService:
     def document_index_port(self) -> V2WorkspaceDocumentIndexPort:
         return V2WorkspaceDocumentIndexPort(
             self._chroma_path,
-            embedding_client=self._embedding_client,
+            embedding_client=self.embedding_client,
         )
 
     def load_evidence_map(self) -> dict[str, Evidence]:
@@ -325,22 +358,34 @@ class V2KnowledgeService:
             corpus_name=corpus_name,
             source_count=source_count,
             passage_count=passage_count,
-            rag_engine=self.embedding_client.status_info(),
+            rag_engine=self.embedding_client.status_info(
+                allow_online=self._allow_online_embeddings is not False
+            ),
             model_configured=self.model_configured,
             model_config_hint=self.model_config_hint,
         )
 
     def probe_embeddings(self) -> RagProbeResult:
-        if not self._allow_online_embeddings:
+        client = self.embedding_client
+        if not self._effective_allow_online(client):
+            message = (
+                "当前实例未配置在线向量服务密钥，使用本地向量检索。"
+                if (
+                    self._allow_online_embeddings is None
+                    and client.settings.embedding_provider != "local"
+                    and client.settings.embedding_api_key is None
+                )
+                else "当前实例已禁用在线向量服务，使用本地向量检索。"
+            )
             return RagProbeResult(
                 status="local_fallback",
                 provider="local",
                 embedding_model=LOCAL_MODEL,
                 dimensions=LOCAL_DIMENSIONS,
-                rerank_model=self.embedding_client.settings.rerank_model,
-                message="当前实例已禁用在线向量服务，使用本地向量检索。",
+                rerank_model=client.settings.rerank_model,
+                message=message,
             )
-        return self.embedding_client.probe()
+        return _sanitize_v2_probe_result(client, client.probe())
 
     def retrieve_evidence(
         self,
@@ -355,8 +400,11 @@ class V2KnowledgeService:
         allow_online: bool | None = None,
     ) -> tuple[list[Evidence], dict]:
         effective_day = self._as_of_provider() if as_of is None else as_of
+        client = self.embedding_client
         effective_online = (
-            self._allow_online_embeddings if allow_online is None else allow_online
+            self._effective_allow_online(client)
+            if allow_online is None
+            else allow_online
         )
         telemetry: dict = {}
         hits = retrieve_dual_evidence(
@@ -371,7 +419,7 @@ class V2KnowledgeService:
             use_rerank=use_rerank,
             telemetry=telemetry,
             allow_online=effective_online,
-            embedding_client=self.embedding_client,
+            embedding_client=client,
         )
         return hits, telemetry
 
@@ -442,6 +490,20 @@ class V2KnowledgeService:
         evidence_items = [to_evidence_item(item) for item in hits]
         provider = self._model_provider if model_provider is None else model_provider
         if provider is None:
+            used_online = telemetry.get("embedding_backend") in (
+                "siliconflow",
+                "mixed",
+            )
+            if used_online:
+                no_model_message = (
+                    NO_MODEL_ONLINE_SYNTHESIS_MESSAGE
+                    if hits
+                    else NO_MODEL_ONLINE_EMPTY_MESSAGE
+                )
+            else:
+                no_model_message = (
+                    NO_MODEL_SYNTHESIS_MESSAGE if hits else NO_MODEL_EMPTY_MESSAGE
+                )
             return KnowledgeQueryResult(
                 query=question,
                 region=region,
@@ -449,9 +511,7 @@ class V2KnowledgeService:
                 synthesis_available=False,
                 synthesis_status="model_not_configured",
                 answer=None,
-                message=(
-                    NO_MODEL_SYNTHESIS_MESSAGE if hits else NO_MODEL_EMPTY_MESSAGE
-                ),
+                message=no_model_message,
                 insufficient=True if not hits else None,
                 citations=[],
                 evidence=evidence_items,
@@ -534,7 +594,7 @@ def _format_model_content(result: KnowledgeQueryResult) -> str:
         parts.append("（证据不足，不能据此推断合同义务或未记载的规则数值。）")
         if result.evidence:
             parts.append(
-                f"可核验的本地证据片段：\n{_format_evidence_summary(result.evidence)}"
+                f"可核验的证据片段：\n{_format_evidence_summary(result.evidence)}"
             )
     elif result.citations:
         cite_lines = []
@@ -685,7 +745,7 @@ def build_rental_knowledge_tool(
             evidence_items = [to_evidence_item(item) for item in hits]
             message = (
                 f"证据综合生成失败（{error.code}）：{error}。"
-                f"已检索到 {len(evidence_items)} 条本地证据片段供核对。"
+                f"已检索到 {len(evidence_items)} 条证据片段供核对。"
             )
             details = {
                 "query": question,

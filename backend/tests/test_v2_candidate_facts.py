@@ -1,6 +1,7 @@
 """Offline contracts for candidate verification and full workspace comparison."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import UTC, date, datetime, timedelta
 from threading import Barrier, Event, Lock
 
@@ -419,8 +420,12 @@ def test_refresh_and_compare_wait_for_shared_candidate_commit(database, monkeypa
             assert joined.wait(5)
 
             # Source IO must not retain a candidate or database write lock.
-            other_save = pool.submit(listings.save_external_listing, offer(13))
-            assert other_save.result(5).monthly_rent_cny == 3500
+            other_save = pool.submit(
+                copy_context().run, listings.save_external_listing, offer(13)
+            )
+            other = other_save.result(5)
+            assert other.monthly_rent_cny == 3500
+            assert listings.list_listings([other.id], workspace_id="default")
 
             release_fetch.set()
             assert finish_waiting.wait(5)

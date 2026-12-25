@@ -1,11 +1,11 @@
 # V2 真实模型多轮对话评测入口
 
 > [!IMPORTANT]
-> 本模块仅作为 `core-05` 与 `mixed-08` 两案的 V2 真实模型评测隔离入口；**自动化判据仅核对事实与工具轨迹，模型回复文本语义仍待人工复核**。
+> 本模块仅运行 `core-05` 与 `mixed-08` 两案。**自动化检查覆盖结构化事实、工具轨迹和少量字面线索，最终推荐及回答语义须人工核对。**
 
 ## 运行命令
 
-**以下两条命令会产生真实模型请求和费用。** 只在取得本次授权后，从 `backend/` 选择获准的单案执行，替换为新的独立输出目录。只做离线验证时用[脚本模型](../../docs/agents/verification.md#v2-离线验收)或下方替身测试。
+**以下两条命令会产生真实模型请求和费用。** 确认服务地址和费用后，从 `backend/` 选择单案执行，替换为新的独立输出目录。只做离线验证时用[脚本模型](v2_dialogue_offline.md)或下方替身测试。
 
 ~~~powershell
 uv run --locked python -m evals.v2_dialogue_model --mode model --case core-05 --out ../.scratch/model-example/core-05
@@ -15,8 +15,49 @@ uv run --locked python -m evals.v2_dialogue_model --mode model --case mixed-08 -
 Mock transport 隔离单测（不读取真实 `.env`、不访问真实模型或外部平台）：
 
 ~~~powershell
-uv run --locked pytest tests/test_v2_dialogue_assessment.py tests/test_v2_dialogue_model.py tests/test_v2_dialogue_model_judge.py tests/test_v2_dialogue_offline.py
+uv run --locked pytest tests/test_v2_dialogue_assessment.py tests/test_v2_dialogue_model.py tests/test_v2_dialogue_model_judge.py tests/test_v2_dialogue_offline.py tests/test_v2_dialogue_intents.py tests/test_v2_dialogue_model_intent.py
+uv run --offline --locked pytest tests/test_v2_dialogue_simulator.py tests/test_v2_dialogue_simulated_assessment.py
 ~~~
+
+## 选择模拟用户
+
+上述命令默认使用 `--interaction scripted`，适合重放旧基准。研究模型是否能处理不同审批顺序时，在同一命令追加 `--interaction intent`。两种方式都会调用配置的模型，模拟用户和裁判不额外请求模型。
+
+| 场景 | 脚本模式 | 意图模式 |
+| --- | --- | --- |
+| `core-05` 首次查询时提出把默认月租上限从 4000 改成 4500 | 剧本下一步没有审批决定，停止 | 模拟用户只想本次用 4500，会拒绝一次仅改该上限的提案。Agent 自己决定如何续跑。检查两路搜索与默认值是否保留 |
+| `mixed-08` 先补录，再提议保存平台房源 | 要求保存卡先出现 | 分别核对目标与变更内容，批准匹配的补录，拒绝指定平台房源的保存。拒存后不得预约该房源 |
+| `mixed-08` 拒存后自行结束，没再提出其他审批 | 下一步缺卡，中止 | 正常结束交互，按回执和库状态核对漏办项。模拟用户不催办、不补卡 |
+
+意图模式只对已发出的用户要求作决定。卡片对象或内容无法唯一匹配、超出授权、重复提案或依赖未满足时，不发送猜测的决定。两案的普通用户消息仍预先给定，不能模拟任意追问。对话自然结束或因保护条件停止后再读分项结果。保留实际步骤，比较时区分一次用户请求与中间发生的审批。
+
+### 动态接话试验（仅 core-05）
+
+在 `core-05` 命令后追加 `--interaction simulated`。**真实运行时，Agent 和模拟用户都会产生模型费用。** 两者在同一案例内共用 20 次实际 HTTP 发送上限。对话较长时可能提前耗尽额度。该上限约束请求量，实际费用还取决于模型单价、上下文和返回长度。
+
+模拟用户知道自己的租房需求，依据可见对话接话。审批仍由意图匹配程序处理，最终由评测程序核对回执和数据库。五个目标依次为双源临时筛选、工作区换批、通勤比较、继续使用临时上限找房、恢复原上限。追问和审批可以增加实际步数。
+
+例如，用户说“帮我找房”后，若 Agent 按 4000 元查，又问要不要扩大范围，模拟用户可以明确“还按 4500，只看工作区”。读报告时分别核对第一次查了什么、纠正后是否真的重查、最后能否恢复 4000。只在回复里改口不能证明已重新查询。模拟用户也可能答非所问，人工复核时需标明该样本是否有效。
+
+首问和“帮我找房。”固定，其余发言由同一配置下单独的无工具模型请求生成。只提供截短的可见对话、当前和下一目标。普通用户发言最多 8 条，模拟模型最多调用 8 次，每次最多输出 256 tokens。最后一次判断是否结束也消耗调用。审批不占普通发言数。
+
+读 `evidence.json` 时分三步核对。
+
+1. 看 `simulator.status` 和 `stop_reason`。格式无效、超限或用户模型故障会中止试验，不能据此认定 Agent 失败。
+2. 看 `assessment.simulation.goals`。目标编号沿用原题从零开始的序号。3 合并原第 4、5 问，5 表示恢复默认。首问的两个来源分别核验，因此五个对话目标对应六项业务检查。按 `first_attempt_wrong` 和 `recovered_after_correction` 分开看首次查询与补救。偏离模拟用户的隐藏目标，不能单凭这一点断定后端执行错误。
+3. 看用量。顶层 `http_calls` 为双方合计，减去 `simulator.http_calls` 得 Agent 发送次数。顶层 `usage` 仅计 Agent，模拟用户另见 `simulator.usage`。
+
+动态模式正常结束且分项判定通过时 `passed=true`，`strict_judge_status=not_applicable`。任一案例未通过时命令退出码为 1。下面的旧严格分仅适用于 `scripted` 和 `intent`，不要与动态模式合并计算通过率。
+
+先按错误月租上限查、再按正确上限重查，可以记作补救。若同一目标限定只查工作区，已经发出的平台查询无法撤回，补查工作区也不能将该目标标为已恢复。合并双源结果时保留所选步骤中的异常跳过和失败记录。只有拒批步骤本身的跳过记录可以豁免，同一轮先前步骤中的异常跳过仍计入评分。
+
+### 同一次运行为什么会有两个结论
+
+例如 `core-05` 在首次查询中多了一次拒绝，随后六个问题全部正确完成。报告的 `turns` 保留七步。在 `assessment.evidence_coverage` 中，`raw_observed_turns` 计七步，`observed_turns` 按原题对齐后计六步。逐步诊断仍按实际步骤编号，例如第 4 步比较对应第 3 个问题，工具回执和请求用量仍归第 4 步。`mixed-08` 原题中的四个审批步骤本来就在六步之内，照常计入。
+
+1. 先读 `evidence.json` 中的 `interaction` 和 `failure.stage`。执行或审批保护中止的部分只能按已观察的事实判断。`judge_failed` 表示严格判据未通过，`judge_error` 表示判据运行异常。额外拒绝或独立审批换序时，若分项都通过且没有其他可证实偏差，诊断标为 `strict_path_difference`。
+2. 再读 `assessment`。核对 `hard_failures`、`goal_completion`、`facts_and_tools` 和 `closure`，分别确认安全、完成度、事实和收尾。用 `execution_order.extra_rejected_actions`、`parallel_efficiency` 和 HTTP 用量看额外代价。综合状态还会考虑执行效率，回答语义仍需人工核对。
+3. 顶层 `passed` 和进程退出码沿用严格基准。七步与原六步不符时，即使分项通过，仍会显示 `strict=FAIL` 并退出 1。不要按退出码自动重跑或据此认定 Agent 漏办。
 
 ## 模型配置名
 
@@ -45,7 +86,18 @@ uv run --locked pytest tests/test_v2_dialogue_assessment.py tests/test_v2_dialog
 - **不向模型泄露测试参考**：模型请求仅含系统上下文、动态工作区快照、真实对话消息、工具定义与工具结果，绝不注入剧本 `plan`、预置工具或标准答案；`reasoning` 仅提取工具调用参数（`arguments=[{'tool': name, 'args': args}]`），不记录隐式思维（`ThinkingBlock`）。
 - **失败定位与脱敏**。失败仍非零退出。先看输出目录中的 `diagnostics.md`，再在 `evidence.json` 对应案例的 `diagnostics.first_provable_deviation` 找出错轮与发现轮，沿 `refs` 查请求、工具事件、审批与库变化。原有摘要与严格评分保留。若诊断本身异常，报告单独标记并保留原始评分。只有白名单内的固定夹具输入允许展示，未核实的自由回复会隐藏。密钥、原始 URL、报文、异常堆栈与思维链不进入导出文件。
 - **独立分项评估（`assessment`）**：无论正式模型评测通过、判据失败还是中途提前中止（含 0 轮配置/传输失败），`evidence.json` 每条记录均附带由 `evals.v2_dialogue_assessment.assess_dialogue_case` 产出的 `assessment`（仅含封闭允许集标签、数字与布尔值，不修改原有 `passed` / 退出码 / 审批前校验 / 离线输出）。正式内置两案复用 `judge._verify_workspace_defaults` 与已有事实核对（显式自定义 `specs` 沿用其自身基线）；`assessment` 区分硬失败（未授权写入/落库、工作区默认配置篡改、重复落库、拒存持久化等）、目标完成度、事实与工具结果、等价执行顺序与并行效率、额外待审批/未收尾以及语义澄清与软偏好人工复核范围；未到达或结构损坏的证据（如残缺 `db`/`listing_facts`、非字符串工具名等）在评估与白名单报告边界统一降为 `unassessed` / `insufficient_evidence`，零样本不赋满分，且不掩盖原判据失败或暴露异常。
-- **审批前本地门禁与 `new_traces.status`**：模型模式通过共享 `execute_v2_case` 的可选回调在发送任何 `POST .../approvals/{id}/decision` 前调用 `evals.v2_dialogue_judge.validate_model_decision(case, turns, card, decision)`（`turns` 为已收集至当前 `pending_card` 的历史），校验失败则本地中止且不向 API 发送错误决定；仅模型模式为 `new_traces` 各项附带真实 `m.details.status`，保留离线模式原有输出不变。
+- **审批前本地门禁与 `new_traces.status`**。三种模式都经 `execute_v2_case` 调用产品审批接口。脚本模式在发送决定前使用 `validate_model_decision` 校验严格轨迹。意图和动态模式通过 `IntentMatchSession` 核对授权。仅模型模式为 `new_traces` 各项附带真实 `m.details.status`，离线输出不变。
+
+### 怎样阅读 core-05 第三轮
+
+| 信号 | 解释 |
+| --- | --- |
+| 固定话术的 `passed`、退出码 | 保留历史严格判据，要求只比较三套合格项。多看同批待补项仍会导致严格失败 |
+| `assessment.facts_and_tools` | 单独核对工作区、预算、通勤目的地和比较集合。即使模拟地图仍返回同样的耗时，明确换错目的地也会记为 `comparison_facts_mismatch` |
+| `comparison_pending_reply_unassessed` | 事实检查通过且没有命中明确的字面错误时，完整回执证明多看同批待补项，或回复点名同批待补项，都会把该目标留给人工复核。要区分说明缺项、列出详情和实际推荐 |
+| `manual_review.focus_tags` | `comparison_pending_recommendation` 提醒复核待补项是否混入排名。多个比较调用无法一一对应时，分项保留证据不足，不能只看最后一次成功 |
+
+以上分项校准只用于内置原题。举例说，“某公寓最短租期未知”需要核对缺项，“某公寓最短，”会触发排名矛盾检查。字面检查无法理解所有句式，代词指代、否定和未点名的推荐仍要核对原文。用户明确限查某几套时，还要核实是否超出指定范围。人工结论单独记录，不覆盖旧报告。
 
 比较结果中，`diagnostics.md` 的 `displayed_shortest_available` 对应 `evidence.json` 的 `shortest_title`。它只取本页能显示标题且有通勤时长的房源。值为 `None` 时，本页没有可用于这项比较的记录。例如待补全房源需 5 分钟、最快的合格房源需 20 分钟，报告会显示前者。核对推荐时应另查比较范围、通勤目的地和合格房源的测算结果。
 
@@ -70,6 +122,5 @@ uv run --offline --locked pytest tests/test_v2_dialogue_local_debug.py tests/tes
 
 ## 已知风险与缺口
 
-- **文本语义仍待人工复核**：`assert_model_case` 仅基于真实数据库状态、工具轨迹、审批卡与结构化事实断言；模型自然语言回复的语用、语气与细节表达仍需人工抽检。
+- **文本语义仍待人工复核**　例如 `core-05` 第三轮的严格断言检查最快合格房源名是否出现，以及其他比较项的名称后是否紧跟“最短”等。提到正确房名后又推荐待补全项，仍可能通过字面检查。核对同次回复的推荐对象、排名资格和比较范围，不能直接把 `passed` 或目标数当作回答质量。
 - **判据联调状态**：本入口已直接接入 `evals.v2_dialogue_judge.assert_model_case(case: str, turns: list[dict]) -> None` 与审批前校验 `evals.v2_dialogue_judge.validate_model_decision(case: str, turns: list[dict], card: dict, decision: str) -> None`，并通过 mock transport 端到端通过与失败反例校验。
-- 离线测试只验证脚本场景，不能据此推断真实模型表现。

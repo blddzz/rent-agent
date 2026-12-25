@@ -120,7 +120,7 @@ onBeforeUnmount(() => {
       <template v-if="result.kind === 'generation_error'">
         <p class="v2-kbr-notice">{{ result.message }}</p>
         <p class="v2-kbr-notice-sub">
-          已保留本次检索到的 {{ result.evidence.length }} 条本地证据片段供核对。
+          已保留本次检索到的 {{ result.evidence.length }} 条证据片段供核对。
         </p>
       </template>
 

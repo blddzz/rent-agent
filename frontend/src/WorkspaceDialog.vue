@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { FolderKanban, Trash2, X } from 'lucide-vue-next'
-import { computed, ref, useId } from 'vue'
+import { computed, nextTick, ref, useId, useTemplateRef } from 'vue'
 import { ApiError } from './http'
 import { useModalDialog } from './useModalDialog'
 import {
@@ -33,6 +33,10 @@ const quickCities = [
 ] as const
 
 const titleId = useId()
+const deleteTitleId = useId()
+const deleteDescId = useId()
+const deleteTriggerBtn = useTemplateRef<HTMLButtonElement>('deleteTriggerBtn')
+const cancelDeleteBtn = useTemplateRef<HTMLButtonElement>('cancelDeleteBtn')
 const isEditing = computed(() => props.workspace !== null)
 
 const name = ref(props.workspace?.name ?? '')
@@ -118,6 +122,20 @@ async function submit() {
   } finally {
     saving.value = false
   }
+}
+
+async function openDeleteConfirm() {
+  if (!props.workspace || busy.value || !props.canDelete) return
+  confirmingDelete.value = true
+  await nextTick()
+  cancelDeleteBtn.value?.focus()
+}
+
+async function cancelDeleteConfirm() {
+  if (busy.value) return
+  confirmingDelete.value = false
+  await nextTick()
+  deleteTriggerBtn.value?.focus()
 }
 
 async function confirmRemove() {
@@ -271,38 +289,62 @@ async function confirmRemove() {
           {{ error }}
         </p>
 
+        <section
+          v-if="isEditing && canDelete && confirmingDelete && workspace"
+          class="workspace-delete-confirm workspace-delete-panel"
+          role="group"
+          :aria-labelledby="deleteTitleId"
+          :aria-describedby="deleteDescId"
+        >
+          <div class="workspace-delete-warning" role="alert">
+            <p :id="deleteTitleId" class="workspace-delete-title">
+              确认删除工作区“{{ workspace.name }}”？
+            </p>
+            <ul class="workspace-delete-counts">
+              <li>候选房源：{{ workspace.listing_count }} 套</li>
+              <li>
+                未归档会话：{{ workspace.session_count }}
+                个（不含已归档；已归档会话也将一并删除）
+              </li>
+              <li>
+                待审批相关记录：{{ workspace.pending_count }}（未归档范围）
+              </li>
+            </ul>
+            <p :id="deleteDescId" class="workspace-delete-detail">
+              同时删除以下全部关联数据：会话（含已归档会话、任务、消息与审批记录）、候选房源、工作区文档、工作区技能、决策记忆、看房草稿、已确认的看房预约及在租核验记录。应用内不可恢复，请核对后再确认删除。
+            </p>
+          </div>
+          <div class="workspace-delete-actions">
+            <button
+              ref="cancelDeleteBtn"
+              type="button"
+              class="secondary workspace-delete-cancel-btn"
+              :disabled="busy"
+              @click="cancelDeleteConfirm"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="workspace-delete-confirm-btn"
+              :disabled="busy"
+              @click="confirmRemove"
+            >
+              {{ deleting ? '删除中…' : '确认删除' }}
+            </button>
+          </div>
+        </section>
+
         <footer class="dialog-actions workspace-dialog-footer">
           <div class="workspace-danger-zone">
             <template v-if="isEditing && canDelete">
-              <div
-                v-if="confirmingDelete"
-                class="workspace-delete-confirm"
-                role="alert"
-              >
-                <span>确认删除此工作区？</span>
-                <button
-                  type="button"
-                  class="workspace-delete-confirm-btn"
-                  :disabled="busy"
-                  @click="confirmRemove"
-                >
-                  {{ deleting ? '删除中…' : '确认删除' }}
-                </button>
-                <button
-                  type="button"
-                  class="secondary workspace-delete-cancel-btn"
-                  :disabled="busy"
-                  @click="confirmingDelete = false"
-                >
-                  取消
-                </button>
-              </div>
               <button
-                v-else
+                v-if="!confirmingDelete"
+                ref="deleteTriggerBtn"
                 type="button"
                 class="secondary workspace-delete-trigger"
                 :disabled="busy"
-                @click="confirmingDelete = true"
+                @click="openDeleteConfirm"
               >
                 <Trash2 :size="15" aria-hidden="true" />
                 删除工作区
@@ -331,3 +373,61 @@ async function confirmRemove() {
     </form>
   </dialog>
 </template>
+
+<style scoped>
+.workspace-delete-panel {
+  display: grid;
+  gap: 0.65rem;
+  margin-top: 0.9rem;
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--error-border);
+  border-radius: 12px;
+  background: var(--error-soft);
+  font-weight: 400;
+}
+
+.workspace-delete-warning {
+  display: grid;
+  gap: 0.45rem;
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
+
+.workspace-delete-title {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+}
+
+.workspace-delete-counts {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 0.2rem;
+  font-size: 0.84rem;
+}
+
+.workspace-delete-detail {
+  margin: 0;
+  font-size: 0.83rem;
+  line-height: 1.5;
+}
+
+.workspace-delete-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+@media (max-width: 640px) {
+  .workspace-delete-actions {
+    justify-content: stretch;
+  }
+
+  .workspace-delete-actions button {
+    flex: 1 1 8rem;
+    min-height: 40px;
+  }
+}
+</style>

@@ -440,3 +440,131 @@ check(sys.modules.get("app.agent.service") is cached_svc, "app.agent.service mut
     evidence = json.loads((cli_out / "evidence.json").read_text(encoding="utf-8"))
     assert [item["case"] for item in evidence] == ["core-05", "mixed-08"]
     assert all(item["passed"] for item in evidence)
+
+
+def test_project_turn_record_pure_projection_and_immutable_result():
+    from dataclasses import FrozenInstanceError
+
+    from app.integrations.listing_sources import ExternalSearchQuery
+    from evals.v2_dialogue_offline import _project_turn_record, _view_messages
+
+    assert _view_messages({"messages": "not-a-list"}) == []
+    assert _view_messages({"messages": b"bytes"}) == []
+    assert _view_messages({"messages": [1, {"role": "user"}, None]}) == [
+        {"role": "user"}
+    ]
+
+    msgs = [
+        {"role": "assistant", "content": [{"type": "text", "text": "第一轮回复"}]},
+        {
+            "role": "tool_result",
+            "details": {
+                "tool_name": "search_listings",
+                "scope": "workspace",
+                "status": "completed",
+                "matches": [{"title": "武林路开间"}],
+            },
+        },
+        {"role": "user", "content": [{"type": "text", "text": "第二轮"}]},
+    ]
+    prior_query = ExternalSearchQuery(
+        city="杭州",
+        max_monthly_rent_cny=4500,
+        lease_months=12,
+        providers=["anjuke"],
+    )
+    proj = _project_turn_record(
+        step_index=1,
+        text="第二轮",
+        card=None,
+        decision=None,
+        model_calls=2,
+        messages=msgs,
+        pending_approval=None,
+        approval_history=(),
+        platform_queries=[prior_query],
+        task_status="timeout",
+        db_state={"budget": 4000},
+        reasoning=[],
+        msg_count=2,
+        trace_count=1,
+        query_count=1,
+        include_trace_status=True,
+    )
+    assert proj.next_msg_count == 3
+    assert proj.next_trace_count == 1
+    assert proj.next_query_count == 1
+    assert proj.assistant_messages == []
+    assert proj.reply_info == {
+        "text": None,
+        "presence": "incomplete_no_final_assistant_message",
+    }
+    assert proj.turn_record["turn"] == 2
+    assert proj.turn_record["reply"] == ""
+    assert proj.turn_record["traces"][0]["status"] == "completed"
+    assert proj.turn_record["new_traces"] == []
+    assert proj.turn_record["platform_requests"] == []
+    assert "simulation_goal" not in proj.turn_record
+    assert "request_start" not in proj.turn_record
+    assert "tool_events" not in proj.turn_record
+    with pytest.raises(FrozenInstanceError):
+        proj.next_msg_count = 99  # type: ignore[misc]
+
+
+def test_execute_v2_case_capture_trace_false_skips_tool_event_queries(
+    tmp_path, monkeypatch
+):
+    from evals import v2_dialogue_offline
+
+    def forbid_tool_events(*_args, **_kwargs):
+        raise AssertionError("_read_tool_events must not run when capture_trace=False")
+
+    monkeypatch.setattr(v2_dialogue_offline, "_read_tool_events", forbid_tool_events)
+    snap = {}
+    result = v2_dialogue_offline.execute_v2_case(
+        "core-05",
+        tmp_path / "no-trace",
+        model_provider=v2_dialogue_offline.OfflineModel("core-05"),
+        capture_trace=False,
+        trace_snapshot=snap,
+    )
+    assert len(result["turns"]) == 6
+    assert all(
+        "request_start" not in t and "request_end" not in t and "tool_events" not in t
+        for t in result["turns"]
+    )
+    assert not any(k.startswith("local_debug_") for k in snap)
+
+
+def test_execute_v2_case_sink_failure_preserves_cursor_boundary(tmp_path):
+    from evals.v2_dialogue_offline import OfflineModel, execute_v2_case
+
+    seen = []
+
+    def hook(_provenance, _folder):
+        def sink(record):
+            seen.append(dict(record))
+            if len(seen) == 1:
+                raise RuntimeError("sink_failed")
+
+        return sink
+
+    with pytest.raises(RuntimeError, match="sink_failed"):
+        execute_v2_case(
+            "core-05",
+            tmp_path / "sink-boundary",
+            model_provider=OfflineModel("core-05"),
+            capture_trace=True,
+            capture_local_debug=True,
+            local_trace_hook=hook,
+        )
+    assert len(seen) == 2
+    committed_attempt, partial_capture = seen
+    assert len(committed_attempt["new_traces"]) == 2
+    assert len(committed_attempt["platform_requests"]) == 1
+    assert len(committed_attempt["tool_events"]) == 2
+    # msg_count/query_count/last_tool_msg_id advance before sink; trace_count after.
+    assert partial_capture["reply"] == ""
+    assert partial_capture["platform_requests"] == []
+    assert partial_capture["tool_events"] == []
+    assert len(partial_capture["new_traces"]) == 2

@@ -815,6 +815,7 @@ def test_rental_knowledge_tool_spec_registration_and_no_model_safety(
     assert err_res.details is not None
     assert err_res.details["error_code"] == "rate_limited"
     assert err_res.details["synthesis_status"] == "generation_error"
+    assert "条证据片段供核对" in err_res.model_content
     assert err_res.structured is not None
     assert err_res.structured["workspace_id"] == ws_id
     err_ids = err_res.structured["retrieved_ids"]
@@ -951,6 +952,7 @@ def test_insufficient_answer_sanitizes_contradictory_body_and_citations_http_and
             assert isinstance(retrieved_ids, list)
             assert contract_chunk_id in retrieved_ids
             assert NO_EVIDENCE in tool_res.model_content
+            assert "可核验的证据片段" in tool_res.model_content
             assert contract_chunk_id in tool_res.model_content
             for forbidden in (
                 "必须承担",

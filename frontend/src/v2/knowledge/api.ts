@@ -225,7 +225,7 @@ export function searchKnowledge(
       body: JSON.stringify(input),
       signal,
     },
-    { fallbackMessage: '本地法规与工作区文档检索失败。' },
+    { fallbackMessage: '法规与工作区文档检索失败。' },
   )
 }
 
@@ -242,6 +242,6 @@ export function answerKnowledge(
       body: JSON.stringify(input),
       signal,
     },
-    { fallbackMessage: '综合回答生成失败，可继续查阅本地检索结果。' },
+    { fallbackMessage: '综合回答生成失败，可继续查阅检索到的证据片段。' },
   )
 }

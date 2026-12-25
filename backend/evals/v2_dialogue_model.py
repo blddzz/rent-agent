@@ -59,6 +59,7 @@ from evals.v2_dialogue_evidence import (
     fallback_unassessed_assessment,
     safe_exception_name,
 )
+from evals.v2_dialogue_intents import ExtraRejectRule, extra_reject_rules_for_case
 from evals.v2_dialogue_judge import assert_model_case
 from evals.v2_dialogue_local_debug import (
     LocalDebugCaseCapture,
@@ -75,7 +76,15 @@ from evals.v2_dialogue_offline import (
     block_v1_imports,
     execute_v2_case,
     extract_assistant_tool_reasoning,
+    source_cases,
     verify_execution_provenance,
+)
+from evals.v2_dialogue_simulator import (
+    CORE_05_SIMULATION_GOAL_SET,
+    SIMULATED_CASE,
+    Core05UserSimulator,
+    RoleHttpCounts,
+    RoleRoutingTransport,
 )
 
 CASE_CALL_LIMITS: dict[str, int] = {
@@ -88,6 +97,14 @@ MAX_EVAL_OUTPUT_TOKENS = 4_096
 
 MANUAL_REVIEW_NOTE_PASS = "仅事实与工具轨迹通过自动校验，模型回复文本语义待人工复核。"
 MANUAL_REVIEW_NOTE_FAIL = "自动事实与轨迹校验未通过；文本语义仍待人工复核。"
+MANUAL_REVIEW_NOTE_INTENT_PASS = (
+    "历史严格轨迹未通过；业务分项通过，但文本语义仍待人工复核。"
+)
+MANUAL_REVIEW_NOTE_SIMULATED_PASS = (
+    "严格旧轨迹判据不适用（动态模拟多轮）；按业务分项评估通过，但文本语义仍待人工复核。"
+)
+MANUAL_REVIEW_NOTE_SIMULATED_FAIL = "严格旧轨迹判据不适用（动态模拟多轮）；业务分项评估未通过或提前中止，文本语义仍待人工复核。"
+_ALLOWED_INTERACTION_MODES = frozenset({"scripted", "intent", "simulated"})
 
 _SAFE_ERROR_MESSAGES: dict[str, str] = {
     "model_not_configured": "未配置对话模型：请补全环境变量或后端配置后重试。",
@@ -111,6 +128,16 @@ _SAFE_ERROR_MESSAGES: dict[str, str] = {
     "turn_timeout": "模型单轮等待超时。",
     "missing_approval_card": "未生成预期的待审批卡片。",
     "unexpected_approval_card": "出现了未预期的待审批卡片。",
+    "intent_ambiguous": "意图匹配出现歧义，已在提交决定前安全中止。",
+    "intent_args_mismatch": "待审批卡片参数与预期意图不一致，已在提交决定前安全中止。",
+    "intent_dependency_blocked": "待审批操作的前置依赖尚未完成，已在提交决定前安全中止。",
+    "intent_duplicate_write": "出现了重复或超出拒绝次数的待审批操作，已在提交决定前安全中止。",
+    "intent_invalid_card": "待审批卡片结构或工具无效，已在提交决定前安全中止。",
+    "intent_missing_args": "意图缺少结构化参数，已在提交决定前安全中止。",
+    "intent_no_match": "未找到匹配的授权意图，已在提交决定前安全中止。",
+    "intent_rejected_dependent_blocked": "已拒绝操作的依赖写入被提出，已在提交决定前安全中止。",
+    "intent_unauthorized_turn": "当前用户请求未授权该待审批操作，已在提交决定前安全中止。",
+    "invalid_evidence_response": "审批回执与实际决定或卡片不一致，评测已安全中止。",
     "http_error": "本地会话接口返回非成功 HTTP 状态。",
     "output_truncated": "模型输出达到长度上限且未能恢复。",
     "empty_tool_calls": "模型返回空的工具调用批次。",
@@ -130,6 +157,11 @@ _SAFE_ERROR_MESSAGES: dict[str, str] = {
     "task_interrupted": "对话任务已中断。",
     "judge_failed": "事实与轨迹判据校验未通过（文本语义仍需人工复核）。",
     "judge_error": "判据校验发生结构或类型异常（文本语义仍需人工复核）。",
+    "simulator_error": "模拟用户模型调用失败，评测已安全中止（非被测 Agent 失败）。",
+    "simulator_invalid_output": "模拟用户输出格式无效或违反约束，评测已安全中止（非被测 Agent 失败）。",
+    "simulator_turn_limit_exceeded": "模拟用户超过普通用户消息或调用上限，评测已安全中止（非被测 Agent 失败）。",
+    "simulator_incomplete_goals": "模拟用户在上限内未完成全部目标，评测已安全中止（非被测 Agent 失败）。",
+    "simulator_budget_exceeded": "模拟用户调用触发共享 HTTP 上限，评测已安全中止（非被测 Agent 失败）。",
     "model_error": "模型任务执行失败。",
 }
 
@@ -488,6 +520,7 @@ def _whitelist_turn(
     assistant_messages: Sequence[Mapping[str, Any]],
     *,
     default_turn: int = 0,
+    include_simulation_goal: bool = False,
 ) -> dict[str, Any]:
     safe_msgs = _safe_sequence(assistant_messages)
     if not isinstance(turn, Mapping):
@@ -518,7 +551,7 @@ def _whitelist_turn(
     raw_decision = turn.get("decision")
     raw_pending = turn.get("pending")
     turn_no = _safe_int(turn.get("turn"))
-    return {
+    payload: dict[str, Any] = {
         "turn": turn_no if turn_no is not None else default_turn,
         "decision": (
             None
@@ -556,12 +589,70 @@ def _whitelist_turn(
             "appointments": _safe_int(db.get("appointments")) or 0,
         },
     }
+    if include_simulation_goal:
+        goal = _safe_int(turn.get("simulation_goal"))
+        if goal is not None and goal in CORE_05_SIMULATION_GOAL_SET:
+            payload["simulation_goal"] = goal
+    return payload
+
+
+def _evaluate_assessment(
+    *,
+    case: str,
+    safe_interaction: str,
+    safe_turns: Sequence[Any],
+    resolved_assessment_failure: dict[str, Any] | None,
+    http_calls: int,
+    max_http_calls: int,
+    platform_queries: int,
+    extra_reject_rules: Sequence[ExtraRejectRule],
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "failure": resolved_assessment_failure,
+        "http_calls": http_calls,
+        "max_http_calls": max_http_calls,
+        "platform_queries": platform_queries,
+        "match_intents": safe_interaction in ("intent", "simulated"),
+        "extra_reject_rules": extra_reject_rules,
+    }
+    if safe_interaction == "simulated":
+        kwargs["simulated"] = True
+    try:
+        return assess_dialogue_case(case, safe_turns, **kwargs)
+    except Exception:
+        expected = (
+            len(CORE_05_SIMULATION_GOAL_SET)
+            if safe_interaction == "simulated"
+            else len(INPUTS.get(case, ()))
+        )
+        return fallback_unassessed_assessment(expected_turns=expected)
+
+
+def _resolve_manual_review_note(
+    *,
+    is_simulated: bool,
+    effective_passed: bool,
+    safe_interaction: str,
+    assessment: Mapping[str, Any],
+) -> str:
+    if is_simulated:
+        return (
+            MANUAL_REVIEW_NOTE_SIMULATED_PASS
+            if effective_passed
+            else MANUAL_REVIEW_NOTE_SIMULATED_FAIL
+        )
+    if effective_passed:
+        return MANUAL_REVIEW_NOTE_PASS
+    if safe_interaction == "intent" and assessment.get("overall_status") == "passed":
+        return MANUAL_REVIEW_NOTE_INTENT_PASS
+    return MANUAL_REVIEW_NOTE_FAIL
 
 
 def _whitelist_report(
     *,
     case: str,
     passed: bool,
+    interaction: str = "scripted",
     model_provider: str | None,
     model_name: str,
     http_calls: int,
@@ -572,17 +663,19 @@ def _whitelist_report(
     context_metrics: Mapping[str, Any],
     assistant_messages: Sequence[Mapping[str, Any]],
     failure: Mapping[str, Any] | None = None,
+    assessment_failure: Mapping[str, Any] | None | object = _UNSET,
+    extra_reject_rules: Sequence[ExtraRejectRule] = (),
+    usage_http_calls: int | None = None,
+    simulator_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    safe_interaction = _safe_choice(
+        interaction, _ALLOWED_INTERACTION_MODES, fallback="scripted"
+    )
+    is_simulated = safe_interaction == "simulated"
+    agent_usage_calls = http_calls if usage_http_calls is None else usage_http_calls
     metrics = context_metrics if isinstance(context_metrics, Mapping) else {}
     total_usage = _safe_usage_dict(metrics.get("total_usage"))
     compaction_usage = _safe_usage_dict(metrics.get("compaction_usage"))
-    _, usage_status = _summarize_assistant_usage(
-        _safe_sequence(assistant_messages),
-        http_calls=http_calls,
-        had_failure=not passed,
-    )
-    if total_usage is None:
-        usage_status = "not_called" if http_calls == 0 else "missing"
     safe_provider = (
         model_provider if model_provider in _ALLOWED_MODEL_PROVIDERS else None
     )
@@ -596,32 +689,56 @@ def _whitelist_report(
             turn,
             safe_turn_msgs[i] if i < len(safe_turn_msgs) else (),
             default_turn=i + 1,
+            include_simulation_goal=is_simulated,
         )
         for i, turn in enumerate(safe_turns)
     ]
     safe_failure = dict(failure) if isinstance(failure, Mapping) else None
-    try:
-        assessment = assess_dialogue_case(
-            case,
-            safe_turns,
-            failure=safe_failure,
-            http_calls=http_calls,
-            max_http_calls=max_http_calls,
-            platform_queries=platform_queries,
+    resolved_assessment_failure = (
+        safe_failure
+        if assessment_failure is _UNSET
+        else (
+            dict(assessment_failure)
+            if isinstance(assessment_failure, Mapping)
+            else None
         )
-    except Exception:
-        assessment = fallback_unassessed_assessment(
-            expected_turns=len(INPUTS.get(case, ()))
-        )
-    return {
+    )
+    assessment = _evaluate_assessment(
+        case=case,
+        safe_interaction=safe_interaction,
+        safe_turns=safe_turns,
+        resolved_assessment_failure=resolved_assessment_failure,
+        http_calls=http_calls,
+        max_http_calls=max_http_calls,
+        platform_queries=platform_queries,
+        extra_reject_rules=extra_reject_rules,
+    )
+    effective_passed = (
+        (safe_failure is None and assessment.get("overall_status") == "passed")
+        if is_simulated
+        else bool(passed)
+    )
+    _, usage_status = _summarize_assistant_usage(
+        _safe_sequence(assistant_messages),
+        http_calls=agent_usage_calls,
+        had_failure=not effective_passed,
+    )
+    if total_usage is None:
+        usage_status = "not_called" if agent_usage_calls == 0 else "missing"
+    manual_note = _resolve_manual_review_note(
+        is_simulated=is_simulated,
+        effective_passed=effective_passed,
+        safe_interaction=safe_interaction,
+        assessment=assessment,
+    )
+    report: dict[str, Any] = {
         "case": case if case in CASES else "unknown_case",
         "mode": "model",
-        "passed": bool(passed),
+        "interaction": safe_interaction,
+        "passed": effective_passed,
         "verification_scope": "facts_and_traces_only",
         "manual_review_required": True,
-        "manual_review_note": (
-            MANUAL_REVIEW_NOTE_PASS if passed else MANUAL_REVIEW_NOTE_FAIL
-        ),
+        "manual_review_note": manual_note,
         "model_provider": safe_provider,
         "model_name": safe_model_name,
         "http_calls": http_calls,
@@ -636,6 +753,11 @@ def _whitelist_report(
         "failure": safe_failure,
         "assessment": assessment,
     }
+    if is_simulated:
+        report["strict_judge_status"] = "not_applicable"
+        if isinstance(simulator_summary, Mapping):
+            report["simulator"] = dict(simulator_summary)
+    return report
 
 
 def _failure_report(
@@ -644,6 +766,7 @@ def _failure_report(
     stage: str,
     error_code: str,
     max_http_calls: int,
+    interaction: str = "scripted",
     model_provider: str | None = None,
     model_name: str = "",
     failed_turn: int | None = None,
@@ -656,6 +779,10 @@ def _failure_report(
     turn_assistant_messages: Sequence[Sequence[Mapping[str, Any]]] = (),
     context_metrics: Mapping[str, Any] | None = None,
     assistant_messages: Sequence[Mapping[str, Any]] = (),
+    assessment_failure: Mapping[str, Any] | None | object = _UNSET,
+    extra_reject_rules: Sequence[ExtraRejectRule] = (),
+    usage_http_calls: int | None = None,
+    simulator_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     safe_stage = _safe_choice(stage, _ALLOWED_FAILURE_STAGES, fallback="execution")
     safe_code = _normalize_error_code(error_code, stage=safe_stage)
@@ -670,9 +797,19 @@ def _failure_report(
         if task_status is None
         else _safe_choice(task_status, _ALLOWED_TASK_STATUSES, fallback="unknown")
     )
+    failure_payload = {
+        "stage": safe_stage,
+        "error_code": safe_code,
+        "failed_turn": safe_turn,
+        "task_status": safe_task_status,
+        "http_status": safe_http_status,
+        "judge_location": judge_location,
+        "message": _safe_error_message(safe_code),
+    }
     return _whitelist_report(
         case=case,
         passed=False,
+        interaction=interaction,
         model_provider=model_provider,
         model_name=model_name,
         http_calls=http_calls,
@@ -682,15 +819,13 @@ def _failure_report(
         turn_assistant_messages=turn_assistant_messages,
         context_metrics=context_metrics or {},
         assistant_messages=assistant_messages,
-        failure={
-            "stage": safe_stage,
-            "error_code": safe_code,
-            "failed_turn": safe_turn,
-            "task_status": safe_task_status,
-            "http_status": safe_http_status,
-            "judge_location": judge_location,
-            "message": _safe_error_message(safe_code),
-        },
+        failure=failure_payload,
+        assessment_failure=(
+            failure_payload if assessment_failure is _UNSET else assessment_failure
+        ),
+        extra_reject_rules=extra_reject_rules,
+        usage_http_calls=usage_http_calls,
+        simulator_summary=simulator_summary,
     )
 
 
@@ -944,7 +1079,11 @@ def _record_local_debug_capture(
 
 
 def _build_eval_trace(
-    case: str, out_dir: Path, secrets: tuple[str, ...]
+    case: str,
+    out_dir: Path,
+    secrets: tuple[str, ...],
+    *,
+    sim_recorder: _local_trace.LocalTraceRecorder | None = None,
 ) -> tuple[_local_trace.LocalTraceRecorder, Callable[[Any, Path], Any]]:
     recorder = _local_trace.LocalTraceRecorder()
     omitted_fields = {"reasoning", "traces", "new_traces", "platform_requests"}
@@ -972,6 +1111,14 @@ def _build_eval_trace(
             extra_secrets=secrets,
         ):
             return None
+        if sim_recorder is not None and not sim_recorder.activate(
+            f"eval-{case}-sim-",
+            trace_root=trace_root,
+            protected_paths=(out_dir, debug_dir, folder),
+            extra_secrets=secrets,
+        ):
+            recorder.close()
+            return None
         return lambda turn_record: recorder.write_event(
             "turn_snapshot",
             {
@@ -985,10 +1132,183 @@ def _build_eval_trace(
     return recorder, _activate
 
 
+def _build_model_transport_bundle(
+    *,
+    case: str,
+    root: Path,
+    interaction: str,
+    provider_config: ProviderConfig,
+    expected_url: httpx.URL,
+    call_limit: int,
+    transport: httpx.BaseTransport | None,
+    local_trace_enabled: bool,
+    runtime_secrets: tuple[str, ...],
+) -> tuple[
+    _RestrictedModelTransport,
+    ObservedModelProvider,
+    _local_trace.LocalTraceRecorder | None,
+    _local_trace.LocalTraceRecorder | None,
+    Callable[[Any, Path], Any] | None,
+    RoleHttpCounts | None,
+    Core05UserSimulator | None,
+]:
+    """Assemble shared _RestrictedModelTransport plus isolated agent/simulator roles."""
+    is_simulated = interaction == "simulated"
+    sim_trace_rec = (
+        _local_trace.LocalTraceRecorder()
+        if is_simulated and local_trace_enabled
+        else None
+    )
+    trace_rec, local_trace_hook = (
+        _build_eval_trace(case, root, runtime_secrets, sim_recorder=sim_trace_rec)
+        if local_trace_enabled
+        else (None, None)
+    )
+    role_counts = RoleHttpCounts() if is_simulated else None
+    if is_simulated and role_counts is not None:
+        base_transport = transport or httpx.HTTPTransport(trust_env=False, proxy=None)
+        inner: httpx.BaseTransport | None = RoleRoutingTransport(
+            base_transport=base_transport,
+            role_counts=role_counts,
+            agent_trace_transport=(
+                _local_trace.TracingTransport(base_transport, trace_rec)
+                if trace_rec is not None
+                else None
+            ),
+            simulator_trace_transport=(
+                _local_trace.TracingTransport(base_transport, sim_trace_rec)
+                if sim_trace_rec is not None
+                else None
+            ),
+        )
+    else:
+        inner = (
+            _local_trace.TracingTransport(
+                transport or httpx.HTTPTransport(trust_env=False, proxy=None), trace_rec
+            )
+            if trace_rec
+            else transport
+        )
+    guarded_transport = _RestrictedModelTransport(
+        expected_url=expected_url,
+        max_http_calls=call_limit,
+        inner_transport=inner,
+    )
+    http_provider: HttpModelProvider = build_model_provider(
+        provider_config, transport=guarded_transport
+    )
+    observed_provider = ObservedModelProvider(
+        _local_trace.TracingModelProvider(http_provider, trace_rec)
+        if trace_rec
+        else http_provider,
+        is_offline_fixture=False,
+    )
+    simulator: Core05UserSimulator | None = None
+    if is_simulated:
+        sim_http_provider: Any = build_model_provider(
+            provider_config, transport=guarded_transport
+        )
+        if sim_trace_rec is not None:
+            sim_http_provider = _local_trace.TracingModelProvider(
+                sim_http_provider, sim_trace_rec
+            )
+        simulator = Core05UserSimulator(
+            provider=sim_http_provider,
+            source_turns=source_cases()[case]["turns"],
+            role_counts=role_counts,
+            budget_exceeded=lambda: guarded_transport.budget_exceeded,
+        )
+    return (
+        guarded_transport,
+        observed_provider,
+        trace_rec,
+        sim_trace_rec,
+        local_trace_hook,
+        role_counts,
+        simulator,
+    )
+
+
+def _finalize_execution_report(
+    *,
+    case: str,
+    interaction: str,
+    result: Mapping[str, Any],
+    call_limit: int,
+    provider_name: str,
+    model_name: str,
+    total_http_calls: int,
+    usage_http_calls: int,
+    extra_reject_rules: Sequence[ExtraRejectRule],
+    simulator_summary: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    turns = result["turns"]
+    if interaction == "simulated":
+        return _whitelist_report(
+            case=case,
+            interaction=interaction,
+            passed=False,
+            model_provider=provider_name,
+            model_name=model_name,
+            http_calls=total_http_calls,
+            max_http_calls=call_limit,
+            platform_queries=int(result["platform_queries"]),
+            turns=turns,
+            turn_assistant_messages=result["turn_assistant_messages"],
+            context_metrics=result["context_metrics"],
+            assistant_messages=result["assistant_messages"],
+            extra_reject_rules=extra_reject_rules,
+            usage_http_calls=usage_http_calls,
+            simulator_summary=simulator_summary,
+        )
+    use_intents = interaction == "intent"
+    try:
+        assert_model_case(case, turns)
+    except Exception as error:
+        return _failure_report(
+            case=case,
+            interaction=interaction,
+            stage="judge",
+            error_code=(
+                "judge_failed" if isinstance(error, AssertionError) else "judge_error"
+            ),
+            max_http_calls=call_limit,
+            model_provider=provider_name,
+            model_name=model_name,
+            judge_location=_extract_safe_judge_location(error),
+            http_calls=total_http_calls,
+            platform_queries=int(result["platform_queries"]),
+            turns=turns,
+            turn_assistant_messages=result["turn_assistant_messages"],
+            context_metrics=result["context_metrics"],
+            assistant_messages=result["assistant_messages"],
+            assessment_failure=None
+            if use_intents and isinstance(error, AssertionError)
+            else _UNSET,
+            extra_reject_rules=extra_reject_rules,
+        )
+    return _whitelist_report(
+        case=case,
+        interaction=interaction,
+        passed=True,
+        model_provider=provider_name,
+        model_name=model_name,
+        http_calls=total_http_calls,
+        max_http_calls=call_limit,
+        platform_queries=int(result["platform_queries"]),
+        turns=turns,
+        turn_assistant_messages=result["turn_assistant_messages"],
+        context_metrics=result["context_metrics"],
+        assistant_messages=result["assistant_messages"],
+        extra_reject_rules=extra_reject_rules,
+    )
+
+
 def run_model_case(
     case: str,
     root: Path,
     *,
+    interaction: str = "scripted",
     transport: httpx.BaseTransport | None = None,
     max_http_calls: int | None = None,
     turn_timeout_seconds: float | None = None,
@@ -998,6 +1318,14 @@ def run_model_case(
     """Run one V2 dialogue case against the formal HttpModelProvider with strict guards."""
     if case not in CASES:
         raise ValueError(f"unsupported model eval case: {case}")
+    if interaction not in _ALLOWED_INTERACTION_MODES:
+        raise ValueError(f"unsupported interaction mode: {interaction}")
+    if interaction == "simulated" and case != SIMULATED_CASE:
+        raise ValueError(
+            f"simulated interaction is only supported for {SIMULATED_CASE}, got: {case}"
+        )
+    use_intents = interaction in ("intent", "simulated")
+    extra_reject_rules = extra_reject_rules_for_case(case) if use_intents else ()
 
     cap = CASE_CALL_LIMITS[case]
     if max_http_calls is not None:
@@ -1027,9 +1355,11 @@ def run_model_case(
             provider=None,
             report=_failure_report(
                 case=case,
+                interaction=interaction,
                 stage="config",
                 error_code=str(error),
                 max_http_calls=call_limit,
+                extra_reject_rules=extra_reject_rules,
             ),
         )
         _record_local_debug_capture(
@@ -1062,28 +1392,29 @@ def run_model_case(
         )
     )
     trace_snapshot: dict[str, Any] = {}
-    trace_rec, local_trace_hook = (
-        _build_eval_trace(case, root, runtime_secrets)
-        if local_debug_enabled and not local_debug_secret_error
-        else (None, None)
-    )
-    guarded_transport = _RestrictedModelTransport(
+    (
+        guarded_transport,
+        observed_provider,
+        trace_rec,
+        sim_trace_rec,
+        local_trace_hook,
+        role_counts,
+        simulator,
+    ) = _build_model_transport_bundle(
+        case=case,
+        root=root,
+        interaction=interaction,
+        provider_config=provider_config,
         expected_url=expected_url,
-        max_http_calls=call_limit,
-        inner_transport=_local_trace.TracingTransport(
-            transport or httpx.HTTPTransport(trust_env=False, proxy=None), trace_rec
-        )
-        if trace_rec
-        else transport,
+        call_limit=call_limit,
+        transport=transport,
+        local_trace_enabled=local_debug_enabled and not local_debug_secret_error,
+        runtime_secrets=runtime_secrets,
     )
-    http_provider: HttpModelProvider = build_model_provider(
-        provider_config, transport=guarded_transport
-    )
-    observed_provider = ObservedModelProvider(
-        _local_trace.TracingModelProvider(http_provider, trace_rec)
-        if trace_rec
-        else http_provider,
-        is_offline_fixture=False,
+    agent_counter = (
+        (lambda: role_counts.snapshot()[0])
+        if role_counts is not None
+        else (lambda: guarded_transport.http_calls)
     )
     report: dict[str, Any]
     diag_turns: Sequence[Mapping[str, Any]]
@@ -1097,16 +1428,23 @@ def run_model_case(
                     model_settings=settings,
                     budget=budget,
                     turn_timeout_seconds=wait_timeout,
-                    call_counter=lambda: guarded_transport.http_calls,
+                    call_counter=agent_counter,
                     request_counter=lambda: observed_provider.call_count,
                     reasoning_extractor=lambda _start, msgs: (
                         extract_assistant_tool_reasoning(msgs)
                     ),
-                    decision_validator=lambda c, t, card, dec: (
-                        v2_dialogue_judge.validate_model_decision(c, t, card, dec)
+                    decision_validator=None
+                    if use_intents
+                    else (
+                        lambda c, t, card, dec: (
+                            v2_dialogue_judge.validate_model_decision(c, t, card, dec)
+                        )
                     ),
                     include_trace_status=True,
                     fail_on_terminal_error=True,
+                    match_intents=use_intents,
+                    extra_reject_rules=extra_reject_rules,
+                    user_simulator=simulator,
                     capture_trace=True,
                     trace_snapshot=trace_snapshot,
                     capture_local_debug=local_debug_enabled,
@@ -1116,6 +1454,7 @@ def run_model_case(
                 error_code = (
                     "model_call_budget_exceeded"
                     if guarded_transport.budget_exceeded
+                    and not failure.error_code.startswith("simulator_")
                     else failure.error_code
                 )
                 judge_location = (
@@ -1125,6 +1464,7 @@ def run_model_case(
                 )
                 report = _failure_report(
                     case=case,
+                    interaction=interaction,
                     stage=failure.stage,
                     error_code=error_code,
                     max_http_calls=call_limit,
@@ -1140,6 +1480,9 @@ def run_model_case(
                     turn_assistant_messages=failure.turn_assistant_messages,
                     context_metrics=failure.context_metrics,
                     assistant_messages=failure.assistant_messages,
+                    extra_reject_rules=extra_reject_rules,
+                    usage_http_calls=agent_counter(),
+                    simulator_summary=simulator.summary() if simulator else None,
                 )
                 snapshot_turns = trace_snapshot.get("turns")
                 diag_turns = (
@@ -1156,6 +1499,7 @@ def run_model_case(
                 settled_turns = list(trace_snapshot.get("settled_turns") or ())
                 report = _failure_report(
                     case=case,
+                    interaction=interaction,
                     stage="execution",
                     error_code="model_error",
                     max_http_calls=call_limit,
@@ -1169,53 +1513,33 @@ def run_model_case(
                     ),
                     context_metrics=trace_snapshot.get("context_metrics") or {},
                     assistant_messages=(trace_snapshot.get("assistant_messages") or ()),
+                    extra_reject_rules=extra_reject_rules,
+                    usage_http_calls=agent_counter(),
+                    simulator_summary=simulator.summary() if simulator else None,
                 )
                 diag_turns = list(trace_snapshot.get("turns") or settled_turns)
                 result = None
 
         if result is not None:
-            turns = result["turns"]
-            diag_turns = list(turns)
-            try:
-                assert_model_case(case, turns)
-            except Exception as error:
-                report = _failure_report(
-                    case=case,
-                    stage="judge",
-                    error_code=(
-                        "judge_failed"
-                        if isinstance(error, AssertionError)
-                        else "judge_error"
-                    ),
-                    max_http_calls=call_limit,
-                    model_provider=provider_name,
-                    model_name=model_name,
-                    judge_location=_extract_safe_judge_location(error),
-                    http_calls=guarded_transport.http_calls,
-                    platform_queries=int(result["platform_queries"]),
-                    turns=turns,
-                    turn_assistant_messages=result["turn_assistant_messages"],
-                    context_metrics=result["context_metrics"],
-                    assistant_messages=result["assistant_messages"],
-                )
-            else:
-                report = _whitelist_report(
-                    case=case,
-                    passed=True,
-                    model_provider=provider_name,
-                    model_name=model_name,
-                    http_calls=guarded_transport.http_calls,
-                    max_http_calls=call_limit,
-                    platform_queries=int(result["platform_queries"]),
-                    turns=turns,
-                    turn_assistant_messages=result["turn_assistant_messages"],
-                    context_metrics=result["context_metrics"],
-                    assistant_messages=result["assistant_messages"],
-                )
+            diag_turns = list(result["turns"])
+            report = _finalize_execution_report(
+                case=case,
+                interaction=interaction,
+                result=result,
+                call_limit=call_limit,
+                provider_name=provider_name,
+                model_name=model_name,
+                total_http_calls=guarded_transport.http_calls,
+                usage_http_calls=agent_counter(),
+                extra_reject_rules=extra_reject_rules,
+                simulator_summary=simulator.summary() if simulator else None,
+            )
     finally:
         guarded_transport.shutdown()
         if trace_rec is not None:
             trace_rec.close()
+        if sim_trace_rec is not None:
+            sim_trace_rec.close()
 
     final_report = _attach_model_diagnostics(
         case=case,
@@ -1253,6 +1577,15 @@ def _format_assessment_summary(report: Mapping[str, Any]) -> str:
     goals = assessment.get("goal_completion") or {}
     hard = assessment.get("hard_failures") or {}
     closure = assessment.get("closure") or {}
+    if report.get("interaction") in ("intent", "simulated"):
+        order = assessment.get("execution_order") or {}
+        manual = assessment.get("manual_review") or {}
+        return (
+            f", assessment={assessment.get('overall_status')}"
+            f"(hard={hard.get('status')},goals={goals.get('achieved')}/{goals.get('total')},"
+            f"order={order.get('status')},closure={closure.get('status')},"
+            f"manual={manual.get('status')})"
+        )
     return (
         f", assessment={assessment.get('overall_status')}"
         f"(goals={goals.get('achieved')}/{goals.get('total')},"
@@ -1262,6 +1595,39 @@ def _format_assessment_summary(report: Mapping[str, Any]) -> str:
 
 def _print_case_summary(report: Mapping[str, Any]) -> None:
     assess_part = _format_assessment_summary(report)
+    if report.get("interaction") == "simulated":
+        failure = report.get("failure") or {}
+        sim = report.get("simulator") or {}
+        fail_part = (
+            ""
+            if not failure
+            else f", stage={failure.get('stage')}, code={failure.get('error_code')}, turn={failure.get('failed_turn')}"
+        )
+        print(
+            f"{report['case']}: interaction=simulated, strict=N/A"
+            f"{fail_part}, http_calls={report['http_calls']}/{report['max_http_calls']}, "
+            f"{_format_usage_line(report)}{assess_part}, "
+            f"simulator={sim.get('status')}(calls={sim.get('logical_calls')}/{sim.get('max_logical_calls')},"
+            f"msgs={sim.get('user_messages_sent')}/{sim.get('max_user_messages')},"
+            f"goals={sim.get('goals_visited')})"
+        )
+        return
+    if report.get("interaction") == "intent":
+        strict_label = "PASS" if report["passed"] else "FAIL"
+        failure = report.get("failure") or {}
+        loc = failure.get("judge_location")
+        fail_part = (
+            ""
+            if report["passed"]
+            else f", stage={failure.get('stage')}, code={failure.get('error_code')}, turn={failure.get('failed_turn')}"
+            + (f", location={loc}" if loc else "")
+        )
+        print(
+            f"{report['case']}: interaction=intent, strict={strict_label}"
+            f"{fail_part}, http_calls={report['http_calls']}/{report['max_http_calls']}, "
+            f"{_format_usage_line(report)}{assess_part}"
+        )
+        return
     if report["passed"]:
         print(
             f"{report['case']}: PASS ({MANUAL_REVIEW_NOTE_PASS}), "
@@ -1283,6 +1649,12 @@ def _print_case_summary(report: Mapping[str, Any]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["model"], required=True)
+    parser.add_argument(
+        "--interaction",
+        choices=("scripted", "intent", "simulated"),
+        default="scripted",
+        help="Interaction mode: 'scripted' (default strict baseline), 'intent' (intent-matched approvals), or 'simulated' (core-05 dynamic user simulator).",
+    )
     parser.add_argument("--case", choices=CASES, action="append", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
@@ -1294,14 +1666,23 @@ def main() -> None:
     args = parser.parse_args()
 
     selected_cases = list(dict.fromkeys(args.case))
+    if args.interaction == "simulated" and any(
+        case != SIMULATED_CASE for case in selected_cases
+    ):
+        parser.error(f"--interaction simulated is only supported for {SIMULATED_CASE}")
     args.out.mkdir(parents=True, exist_ok=True)
     local_debug_collector: list[LocalDebugCaseCapture] | None = (
         [] if args.local_debug else None
     )
     reports = [
-        run_model_case(case, args.out, local_debug_collector=local_debug_collector)
+        run_model_case(
+            case,
+            args.out,
+            interaction=args.interaction,
+            local_debug_collector=local_debug_collector,
+        )
         if args.local_debug
-        else run_model_case(case, args.out)
+        else run_model_case(case, args.out, interaction=args.interaction)
         for case in selected_cases
     ]
     (args.out / "evidence.json").write_text(

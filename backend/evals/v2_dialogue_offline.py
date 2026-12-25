@@ -54,9 +54,15 @@ from app.rental_agent.config import V2DatabaseSettings
 from app.rental_agent.model_config import V2ModelSettings
 from app.rental_agent.vectors import V2VectorSettings
 from app.v2_main import create_v2_app
-from evals.v2_dialogue_intents import IntentMatchError, IntentMatchSession
+from evals.v2_dialogue_intents import (
+    ExtraRejectRule,
+    IntentMatchError,
+    IntentMatchSession,
+    validate_approval_receipt,
+)
 from evals.v2_dialogue_judge import assert_case
 from evals.v2_dialogue_judge import require as _require
+from evals.v2_dialogue_simulator import Core05UserSimulator, SimulatorError
 
 CASES = ("core-05", "mixed-08")
 WS = "/api/workspaces/default"
@@ -1269,6 +1275,143 @@ def _verify_local_execution_provenance(
     return proof, None
 
 
+def _next_intent_user_turn(
+    *,
+    user_simulator: Core05UserSimulator | None,
+    intent_session: IntentMatchSession,
+    source_turns: Sequence[Mapping[str, Any]],
+    turns: Sequence[dict[str, Any]],
+    user_cursor: int,
+) -> str | None:
+    """Resolve the next ordinary user message for intent or simulated execution."""
+    if user_simulator is not None:
+        next_step = user_simulator.next_turn(turns)
+        if next_step is None:
+            return None
+        if next_step.is_new_goal:
+            intent_session.authorize_user_turn(next_step.goal)
+        return next_step.text
+    if user_cursor < len(intent_session.plan.user_turn_indices):
+        src_idx = intent_session.plan.user_turn_indices[user_cursor]
+        intent_session.authorize_user_turn(src_idx)
+        return str(source_turns[src_idx]["input"])
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnProjection:
+    """Pure projected turn record, reply metadata, and candidate next cursors."""
+
+    turn_record: dict[str, Any]
+    assistant_messages: list[dict[str, Any]]
+    reply_info: dict[str, Any]
+    next_msg_count: int
+    next_trace_count: int
+    next_query_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedTurn:
+    """Finalized turn projection paired with the next tool_result message cursor."""
+
+    projection: _TurnProjection
+    next_tool_msg_id: int
+
+
+def _view_messages(current_view: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_msgs = current_view.get("messages")
+    if not isinstance(raw_msgs, Sequence) or isinstance(raw_msgs, (str, bytes)):
+        return []
+    return [m for m in raw_msgs if isinstance(m, dict)]
+
+
+def _project_turn_record(
+    *,
+    step_index: int,
+    text: str,
+    card: Mapping[str, Any] | None,
+    decision: str | None,
+    model_calls: int,
+    messages: Sequence[dict[str, Any]],
+    pending_approval: Mapping[str, Any] | None,
+    approval_history: Sequence[Mapping[str, Any]],
+    platform_queries: Sequence[ExternalSearchQuery],
+    task_status: str,
+    db_state: dict[str, Any],
+    reasoning: list[dict[str, Any]],
+    msg_count: int,
+    trace_count: int,
+    query_count: int,
+    include_trace_status: bool = False,
+) -> _TurnProjection:
+    """Project one turn's evidence record and next cursors without side effects."""
+    reduced: list[dict[str, Any]] = [
+        _reduce_trace(
+            (m.get("details") or {}).get("tool_name"),
+            m.get("details") or {},
+            include_status=include_trace_status,
+        )
+        for m in messages
+        if m.get("role") == "tool_result"
+    ]
+    new_messages = messages[msg_count:]
+    turn_asst_msgs = [m for m in new_messages if m.get("role") == "assistant"]
+    queries = [
+        q.model_dump(
+            mode="json",
+            include={
+                "city",
+                "max_monthly_rent_cny",
+                "lease_months",
+                "providers",
+                "keyword",
+                "destination_address",
+                "target_district",
+                "skip_district_priority",
+            },
+        )
+        for q in platform_queries[query_count:]
+    ]
+    reply_info = _extract_turn_final_reply_info(new_messages, task_status=task_status)
+    reply = reply_info["text"] if isinstance(reply_info["text"], str) else ""
+    turn_record: dict[str, Any] = {
+        "turn": step_index + 1,
+        "input": text,
+        "decision": decision,
+        "decision_card_id": card["id"] if card else None,
+        "task_status": task_status,
+        "pending": pending_approval["tool_name"] if pending_approval else None,
+        "pending_card": pending_approval,
+        "approvals": [
+            {
+                "tool": a["tool_name"],
+                "status": a["status"],
+                "id": a["id"],
+                "arguments": a["arguments"],
+                "result": a["result"],
+                "tool_call_id": a.get("tool_call_id"),
+                "trigger_message_id": a.get("trigger_message_id"),
+            }
+            for a in approval_history
+        ],
+        "traces": reduced,
+        "new_traces": reduced[trace_count:],
+        "platform_requests": queries,
+        "db": db_state,
+        "model_calls": model_calls,
+        "reasoning": reasoning,
+        "reply": reply,
+    }
+    return _TurnProjection(
+        turn_record=turn_record,
+        assistant_messages=turn_asst_msgs,
+        reply_info=reply_info,
+        next_msg_count=len(messages),
+        next_trace_count=len(reduced),
+        next_query_count=len(platform_queries),
+    )
+
+
 def execute_v2_case(
     case: str,
     root: Path,
@@ -1286,6 +1429,8 @@ def execute_v2_case(
     include_trace_status: bool = False,
     fail_on_terminal_error: bool = False,
     match_intents: bool = False,
+    extra_reject_rules: Sequence[ExtraRejectRule] = (),
+    user_simulator: Core05UserSimulator | None = None,
     capture_trace: bool = False,
     trace_snapshot: dict[str, Any] | None = None,
     capture_local_debug: bool = False,
@@ -1468,184 +1613,6 @@ def execute_v2_case(
                     )
                 trace_snapshot.update(snapshot_payload)
 
-            def _build_turn_record(
-                *,
-                step_index: int,
-                text: str,
-                card: dict[str, Any] | None,
-                decision: str | None,
-                start: int,
-                req_start: int,
-                current_view: Mapping[str, Any],
-                task_status: str,
-                db_state: dict[str, Any],
-            ) -> tuple[
-                dict[str, Any],
-                list[dict[str, Any]],
-                list[dict[str, Any]],
-                int,
-                int,
-                int,
-            ]:
-                nonlocal local_provenance, local_provenance_error
-                raw_msgs = current_view.get("messages")
-                msgs: list[dict[str, Any]] = (
-                    [m for m in raw_msgs if isinstance(m, dict)]
-                    if isinstance(raw_msgs, Sequence)
-                    else []
-                )
-                reduced: list[dict[str, Any]] = [
-                    _reduce_trace(
-                        (m.get("details") or {}).get("tool_name"),
-                        m.get("details") or {},
-                        include_status=include_trace_status,
-                    )
-                    for m in msgs
-                    if m.get("role") == "tool_result"
-                ]
-                new_messages: list[dict[str, Any]] = msgs[msg_count:]
-                turn_asst_msgs: list[dict[str, Any]] = [
-                    m for m in new_messages if m.get("role") == "assistant"
-                ]
-                pending = current_view.get("pending_approval")
-                queries = [
-                    q.model_dump(
-                        mode="json",
-                        include={
-                            "city",
-                            "max_monthly_rent_cny",
-                            "lease_months",
-                            "providers",
-                            "keyword",
-                            "destination_address",
-                            "target_district",
-                            "skip_district_priority",
-                        },
-                    )
-                    for q in platform.queries[query_count:]
-                ]
-                reasoning = (
-                    reasoning_extractor(start, new_messages)
-                    if reasoning_extractor is not None
-                    else extract_assistant_tool_reasoning(new_messages)
-                )
-                end_calls = (
-                    call_counter() if call_counter is not None else len(reasoning)
-                )
-                reply_info = _extract_turn_final_reply_info(
-                    new_messages, task_status=task_status
-                )
-                reply = (
-                    reply_info["text"] if isinstance(reply_info["text"], str) else ""
-                )
-                if capture_local_debug and local_provenance is not None:
-                    try:
-                        local_debug_turn_replies[step_index + 1] = {
-                            "turn": step_index + 1,
-                            "input": text,
-                            "text": reply_info["text"],
-                            "presence": reply_info["presence"],
-                        }
-                    except Exception:
-                        local_provenance = None
-                        local_provenance_error = "unverified_execution_source"
-                        local_debug_turn_replies.clear()
-                        local_debug_session_ids.clear()
-                turn_record: dict[str, Any] = {
-                    "turn": step_index + 1,
-                    "input": text,
-                    "decision": decision,
-                    "decision_card_id": card["id"] if card else None,
-                    "task_status": task_status,
-                    "pending": pending["tool_name"] if pending else None,
-                    "pending_card": pending,
-                    "approvals": [
-                        {
-                            "tool": a["tool_name"],
-                            "status": a["status"],
-                            "id": a["id"],
-                            "arguments": a["arguments"],
-                            "result": a["result"],
-                            "tool_call_id": a.get("tool_call_id"),
-                            "trigger_message_id": a.get("trigger_message_id"),
-                        }
-                        for a in (current_view.get("approval_history") or ())
-                    ],
-                    "traces": reduced,
-                    "new_traces": reduced[trace_count:],
-                    "platform_requests": queries,
-                    "db": db_state,
-                    "model_calls": end_calls - start,
-                    "reasoning": reasoning,
-                    "reply": reply,
-                }
-                next_tool_msg_id = last_tool_msg_id
-                if capture_trace:
-                    tool_events, next_tool_msg_id = _read_tool_events(
-                        db, session_id, after_message_id=last_tool_msg_id
-                    )
-                    turn_record["request_start"] = req_start
-                    turn_record["request_end"] = _record_count()
-                    turn_record["tool_events"] = tool_events
-                return (
-                    turn_record,
-                    turn_asst_msgs,
-                    reduced,
-                    len(msgs),
-                    len(platform.queries),
-                    next_tool_msg_id,
-                )
-
-            def _capture_partial_step(
-                *,
-                step_index: int,
-                text: str,
-                card: dict[str, Any] | None,
-                decision: str | None,
-                start: int,
-                req_start: int,
-                task_id: str | None,
-            ) -> dict[str, Any] | None:
-                try:
-                    latest_resp = client.get(path, params={"limit": 200})
-                    partial_view: Mapping[str, Any] = (
-                        latest_resp.json() if latest_resp.is_success else view
-                    )
-                except Exception:
-                    partial_view = view
-                partial_status = "timeout"
-                if task_id is not None:
-                    try:
-                        partial_status, _ = _task_outcome(db, task_id)
-                    except Exception:
-                        partial_status = "unknown"
-                try:
-                    partial_db = _state(db)
-                except Exception:
-                    partial_db = {}
-                try:
-                    partial_record, partial_asst_msgs, _, _, _, _ = _build_turn_record(
-                        step_index=step_index,
-                        text=text,
-                        card=card,
-                        decision=decision,
-                        start=start,
-                        req_start=req_start,
-                        current_view=partial_view,
-                        task_status=partial_status,
-                        db_state=partial_db,
-                    )
-                except Exception:
-                    return None
-                _sync_trace_snapshot(
-                    partial_record,
-                    snapshot_view=partial_view,
-                    partial_assistant_messages=partial_asst_msgs,
-                )
-                if trace_turn_sink is not None:
-                    trace_turn_sink(partial_record)
-                return partial_record
-
             _sync_trace_snapshot()
 
             def _build_failure(
@@ -1686,7 +1653,113 @@ def execute_v2_case(
                 start: int,
             ) -> dict[str, Any]:
                 nonlocal view, msg_count, trace_count, query_count, last_tool_msg_id
+                nonlocal local_provenance, local_provenance_error
                 req_start = _record_count()
+
+                def _record_turn(
+                    *,
+                    current_view: Mapping[str, Any],
+                    task_status: str,
+                    db_state: dict[str, Any],
+                ) -> _RecordedTurn:
+                    nonlocal local_provenance, local_provenance_error
+                    msgs = _view_messages(current_view)
+                    new_messages = msgs[msg_count:]
+                    reasoning = (
+                        reasoning_extractor(start, new_messages)
+                        if reasoning_extractor is not None
+                        else extract_assistant_tool_reasoning(new_messages)
+                    )
+                    end_calls = (
+                        call_counter() if call_counter is not None else len(reasoning)
+                    )
+                    projection = _project_turn_record(
+                        step_index=step_index,
+                        text=text,
+                        card=card,
+                        decision=decision,
+                        model_calls=end_calls - start,
+                        messages=msgs,
+                        pending_approval=current_view.get("pending_approval"),
+                        approval_history=current_view.get("approval_history") or (),
+                        platform_queries=platform.queries,
+                        task_status=task_status,
+                        db_state=db_state,
+                        reasoning=reasoning,
+                        msg_count=msg_count,
+                        trace_count=trace_count,
+                        query_count=query_count,
+                        include_trace_status=include_trace_status,
+                    )
+                    if capture_local_debug and local_provenance is not None:
+                        try:
+                            local_debug_turn_replies[step_index + 1] = {
+                                "turn": step_index + 1,
+                                "input": text,
+                                "text": projection.reply_info["text"],
+                                "presence": projection.reply_info["presence"],
+                            }
+                        except Exception:
+                            local_provenance = None
+                            local_provenance_error = "unverified_execution_source"
+                            local_debug_turn_replies.clear()
+                            local_debug_session_ids.clear()
+                    # Approval and partial steps belong to the last ordinary message.
+                    if user_simulator is not None:
+                        projection.turn_record["simulation_goal"] = (
+                            user_simulator.current_goal
+                        )
+                    next_tool_msg_id = last_tool_msg_id
+                    if capture_trace:
+                        tool_events, next_tool_msg_id = _read_tool_events(
+                            db, session_id, after_message_id=last_tool_msg_id
+                        )
+                        projection.turn_record["request_start"] = req_start
+                        projection.turn_record["request_end"] = _record_count()
+                        projection.turn_record["tool_events"] = tool_events
+                    return _RecordedTurn(
+                        projection=projection,
+                        next_tool_msg_id=next_tool_msg_id,
+                    )
+
+                def _capture_partial_step(
+                    task_id: str | None,
+                ) -> dict[str, Any] | None:
+                    try:
+                        latest_resp = client.get(path, params={"limit": 200})
+                        partial_view: Mapping[str, Any] = (
+                            latest_resp.json() if latest_resp.is_success else view
+                        )
+                    except Exception:
+                        partial_view = view
+                    partial_status = "timeout"
+                    if task_id is not None:
+                        try:
+                            partial_status, _ = _task_outcome(db, task_id)
+                        except Exception:
+                            partial_status = "unknown"
+                    try:
+                        partial_db = _state(db)
+                    except Exception:
+                        partial_db = {}
+                    try:
+                        recorded = _record_turn(
+                            current_view=partial_view,
+                            task_status=partial_status,
+                            db_state=partial_db,
+                        )
+                    except Exception:
+                        return None
+                    partial_proj = recorded.projection
+                    _sync_trace_snapshot(
+                        partial_proj.turn_record,
+                        snapshot_view=partial_view,
+                        partial_assistant_messages=partial_proj.assistant_messages,
+                    )
+                    if trace_turn_sink is not None:
+                        trace_turn_sink(partial_proj.turn_record)
+                    return partial_proj.turn_record
+
                 if card is not None:
                     assert decision is not None
                     if decision_validator is not None:
@@ -1743,15 +1816,7 @@ def execute_v2_case(
                             timeout_seconds=turn_timeout_seconds,
                         )
                     except TimeoutError:
-                        partial = _capture_partial_step(
-                            step_index=step_index,
-                            text=text,
-                            card=card,
-                            decision=decision,
-                            start=start,
-                            req_start=req_start,
-                            task_id=task_id,
-                        )
+                        partial = _capture_partial_step(task_id)
                         if fail_on_terminal_error:
                             raise _build_failure(
                                 stage="timeout",
@@ -1761,33 +1826,21 @@ def execute_v2_case(
                             ) from None
                         raise
                     task_status, task_error_code = _task_outcome(db, task_id)
-                    (
-                        turn_record,
-                        turn_asst_msgs,
-                        reduced,
-                        next_msg_count,
-                        next_query_count,
-                        next_tool_msg_id,
-                    ) = _build_turn_record(
-                        step_index=step_index,
-                        text=text,
-                        card=card,
-                        decision=decision,
-                        start=start,
-                        req_start=req_start,
+                    recorded = _record_turn(
                         current_view=view,
                         task_status=task_status,
                         db_state=_state(db),
                     )
-                    msg_count = next_msg_count
-                    query_count = next_query_count
-                    last_tool_msg_id = next_tool_msg_id
-                    turn_assistant_messages.append(turn_asst_msgs)
-                    turns.append(turn_record)
+                    proj = recorded.projection
+                    msg_count = proj.next_msg_count
+                    query_count = proj.next_query_count
+                    last_tool_msg_id = recorded.next_tool_msg_id
+                    turn_assistant_messages.append(proj.assistant_messages)
+                    turns.append(proj.turn_record)
                     if trace_turn_sink is not None:
-                        trace_turn_sink(turn_record)
+                        trace_turn_sink(proj.turn_record)
                     step_committed = True
-                    trace_count = len(reduced)
+                    trace_count = proj.next_trace_count
                     _sync_trace_snapshot()
                     if fail_on_terminal_error and task_status in (
                         "failed",
@@ -1800,20 +1853,12 @@ def execute_v2_case(
                             task_status=task_status,
                             error_code=task_error_code or f"task_{task_status}",
                         )
-                    return turn_record
+                    return proj.turn_record
                 except DialogueTurnFailure:
                     raise
                 except Exception:
                     if not step_committed:
-                        _capture_partial_step(
-                            step_index=step_index,
-                            text=text,
-                            card=card,
-                            decision=decision,
-                            start=start,
-                            req_start=req_start,
-                            task_id=task_id,
-                        )
+                        _capture_partial_step(task_id)
                     raise
 
             if not match_intents:
@@ -1855,13 +1900,22 @@ def execute_v2_case(
                             start=start,
                         )
             else:
-                intent_session = IntentMatchSession.from_specs(source_turns)
+                intent_session = IntentMatchSession.from_specs(
+                    source_turns, extra_reject_rules=extra_reject_rules
+                )
                 user_cursor = 0
+                user_budget = (
+                    user_simulator.max_user_messages
+                    if user_simulator is not None
+                    else len(intent_session.plan.user_turn_indices)
+                )
                 max_steps = (
-                    len(intent_session.plan.user_turn_indices)
+                    user_budget
                     + len(intent_session.plan.intents)
+                    + sum(r.max_uses for r in intent_session.plan.extra_reject_rules)
                     + 4
                 )
+                settled_loop = False
                 for _ in range(max_steps):
                     start = call_counter() if call_counter is not None else 0
                     card = view["pending_approval"]
@@ -1885,32 +1939,57 @@ def execute_v2_case(
                             decision=matched.decision,
                             start=start,
                         )
-                        approval_entry = next(
-                            (
-                                a
-                                for a in turn_record["approvals"]
-                                if a.get("id") == card["id"]
-                            ),
-                            {},
+                        approval_entry, receipt_error = validate_approval_receipt(
+                            turn_record["approvals"],
+                            card_id=card["id"],
+                            tool_name=card["tool_name"],
+                            decision=matched.decision,
                         )
+                        if approval_entry is None or receipt_error is not None:
+                            raise _build_failure(
+                                stage="approval",
+                                failed_turn=step_index + 1,
+                                error_code="invalid_evidence_response",
+                            )
+                        approval_status = str(approval_entry["status"])
                         intent_session.record_resolution(
                             matched.intent,
                             card_id=card["id"],
-                            approval_status=str(approval_entry.get("status", "")),
+                            approval_status=approval_status,
+                            is_extra_reject=matched.is_extra_reject,
                         )
-                    elif user_cursor < len(intent_session.plan.user_turn_indices):
-                        src_idx = intent_session.plan.user_turn_indices[user_cursor]
+                    else:
+                        try:
+                            next_user = _next_intent_user_turn(
+                                user_simulator=user_simulator,
+                                intent_session=intent_session,
+                                source_turns=source_turns,
+                                turns=turns,
+                                user_cursor=user_cursor,
+                            )
+                        except SimulatorError as err:
+                            raise _build_failure(
+                                stage="execution",
+                                failed_turn=step_index + 1,
+                                error_code=err.error_code,
+                            ) from None
+                        if next_user is None:
+                            settled_loop = True
+                            break
                         user_cursor += 1
-                        intent_session.authorize_user_turn(src_idx)
                         _submit_and_record_turn(
                             step_index=step_index,
-                            text=str(source_turns[src_idx]["input"]),
+                            text=next_user,
                             card=None,
                             decision=None,
                             start=start,
                         )
-                    else:
-                        break
+                if not settled_loop:
+                    raise _build_failure(
+                        stage="execution",
+                        failed_turn=max(1, len(turns)),
+                        error_code="model_error",
+                    )
         return {
             "case": case,
             "turns": turns,

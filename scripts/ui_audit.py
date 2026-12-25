@@ -1,4 +1,4 @@
-"""Automated Frontend UI/UX, Contrast (WCAG), and Layout Audit for rent-agent.
+"""Legacy V1 UI/UX audit. Start the V1 backend with start.ps1 -LegacyV1.
 
 Usage:
     uv run --with playwright python scripts/ui_audit.py
@@ -264,7 +264,7 @@ def audit_page(
         page.route("**/api/listings/external/search/stream*", _force_guanyu)
 
         # Set theme & workspace in localStorage cleanly before navigating
-        page.goto(f"{base_url}/", wait_until="domcontentloaded")
+        page.goto(f"{base_url}/v1.html", wait_until="domcontentloaded")
         page.evaluate(
             """([theme, wsId, cmpIds]) => {
                 localStorage.setItem('rent-agent-theme', theme);
@@ -275,7 +275,7 @@ def audit_page(
             }""",
             [theme, workspace_id, comparison_ids],
         )
-        page.goto(f"{base_url}/{hash_route}", wait_until="networkidle")
+        page.goto(f"{base_url}/v1.html{hash_route}", wait_until="networkidle")
         page.wait_for_timeout(650)
 
         metrics = page.evaluate(DOM_AUDIT_JS)

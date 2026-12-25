@@ -1,4 +1,6 @@
 import type {
+  ChatSettingsDraft,
+  ChatSettingsPayload,
   EvalMetricSummary,
   EvalModeKind,
   ModelProviderKind,
@@ -6,6 +8,10 @@ import type {
   SafeEvaluationReport,
   SafeEvaluationResult,
   SafeModelConfigSummary,
+  SafeModelSettingsStatus,
+  SettingsValidationResult,
+  VectorSettingsDraft,
+  VectorSettingsPayload,
 } from './types'
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -344,5 +350,236 @@ export function sanitizeEvaluationResponse(raw: unknown): SafeEvaluationResult {
     reports,
     skippedInvalidCount,
     invalidPayload: false,
+  }
+}
+
+const MAX_SETTINGS_URL_LENGTH = 512
+const MAX_SETTINGS_MODEL_LENGTH = 128
+const MAX_SETTINGS_API_KEY_LENGTH = 512
+const SETTINGS_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/
+const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/
+const IPV4_UNSPECIFIED = '0.0.0.0'
+const IPV6_UNSPECIFIED = '[::]'
+
+function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function isPureAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) > 0x7f) return false
+  }
+  return true
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const lowered = hostname.toLowerCase()
+  return (
+    lowered === 'localhost' ||
+    lowered === '[::1]' ||
+    IPV4_LOOPBACK_RE.test(lowered)
+  )
+}
+
+function normalizeSettingsUrl(
+  raw: string,
+  label: string,
+): { ok: true; url: string; origin: string } | { ok: false; error: string } {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_SETTINGS_URL_LENGTH) {
+    return { ok: false, error: `请填写有效的${label}。` }
+  }
+  if (
+    hasAsciiControlChars(trimmed) ||
+    !isPureAscii(trimmed) ||
+    /[\s\\?#]/.test(trimmed)
+  ) {
+    return { ok: false, error: `${label}包含不允许的字符。` }
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return { ok: false, error: `${label}格式不合法。` }
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: `${label}仅支持 HTTPS 或本机 HTTP 地址。` }
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      error: `${label}不允许包含账号密码、查询参数或片段。`,
+    }
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (host === IPV4_UNSPECIFIED || host === IPV6_UNSPECIFIED) {
+    return { ok: false, error: `${label}不允许使用未指定地址。` }
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHost(host)) {
+    return {
+      ok: false,
+      error: `外部${label}必须使用 HTTPS，HTTP 仅限本机回环地址。`,
+    }
+  }
+  const pathname = parsed.pathname
+  if (
+    pathname.includes('//') ||
+    pathname.split('/').some((seg) => seg === '..')
+  ) {
+    return { ok: false, error: `${label}路径不合法。` }
+  }
+  const cleanPath = pathname.replace(/\/+$/, '')
+  return {
+    ok: true,
+    url: `${parsed.origin}${cleanPath}`,
+    origin: parsed.origin,
+  }
+}
+
+function validateSettingsModelName(
+  raw: string,
+  label: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (hasAsciiControlChars(raw) || raw.length > MAX_SETTINGS_MODEL_LENGTH) {
+    return { ok: false, error: `${label}包含非法字符或超出长度限制。` }
+  }
+  const cleaned = raw.trim()
+  if (!cleaned || cleaned.includes('..') || !SETTINGS_MODEL_RE.test(cleaned)) {
+    return { ok: false, error: `请填写有效的${label}。` }
+  }
+  return { ok: true, value: cleaned }
+}
+
+function validateSettingsApiKey(
+  raw: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (
+    raw.length > MAX_SETTINGS_API_KEY_LENGTH ||
+    hasAsciiControlChars(raw) ||
+    !isPureAscii(raw)
+  ) {
+    return { ok: false, error: '密钥包含不支持的字符或超出长度限制。' }
+  }
+  const cleaned = raw.trim()
+  if (!cleaned) {
+    return { ok: false, error: '启用时必须重新输入 API 密钥。' }
+  }
+  return { ok: true, value: cleaned }
+}
+
+export function sanitizeModelSettingsStatus(
+  raw: unknown,
+): SafeModelSettingsStatus | null {
+  if (!isPlainRecord(raw)) return null
+  if (raw.chat_enabled !== null && typeof raw.chat_enabled !== 'boolean') {
+    return null
+  }
+  if (
+    typeof raw.vector_enabled !== 'boolean' ||
+    typeof raw.rerank_enabled !== 'boolean' ||
+    typeof raw.restart_required !== 'boolean'
+  ) {
+    return null
+  }
+  return {
+    chatEnabled: raw.chat_enabled,
+    vectorEnabled: raw.vector_enabled,
+    rerankEnabled: raw.rerank_enabled,
+    restartRequired: raw.restart_required,
+  }
+}
+
+export function buildChatSettingsEnablePayload(
+  draft: ChatSettingsDraft,
+): SettingsValidationResult<ChatSettingsPayload> {
+  if (
+    draft.provider !== 'responses' &&
+    draft.provider !== 'openai' &&
+    draft.provider !== 'anthropic'
+  ) {
+    return {
+      ok: false,
+      error: '请选择有效的对话模型协议。',
+    }
+  }
+  const url = normalizeSettingsUrl(draft.url, '对话兼容基址')
+  if (!url.ok) return url
+  const model = validateSettingsModelName(draft.model, '对话模型名称')
+  if (!model.ok) return model
+  const apiKey = validateSettingsApiKey(draft.apiKey)
+  if (!apiKey.ok) return apiKey
+  return {
+    ok: true,
+    payload: {
+      enabled: true,
+      provider: draft.provider,
+      url: url.url,
+      model: model.value,
+      api_key: apiKey.value,
+    },
+  }
+}
+
+export function buildVectorSettingsEnablePayload(
+  draft: VectorSettingsDraft,
+): SettingsValidationResult<VectorSettingsPayload> {
+  if (draft.consent !== true) {
+    return {
+      ok: false,
+      error: '启用在线向量前必须勾选同意说明。',
+    }
+  }
+  const url = normalizeSettingsUrl(draft.url, '向量接口地址')
+  if (!url.ok) return url
+  const model = validateSettingsModelName(draft.model, '向量模型名称')
+  if (!model.ok) return model
+  const apiKey = validateSettingsApiKey(draft.apiKey)
+  if (!apiKey.ok) return apiKey
+
+  const rawRerankUrl = draft.rerankUrl.trim()
+  const rawRerankModel = draft.rerankModel.trim()
+  if (!rawRerankUrl && !rawRerankModel) {
+    return {
+      ok: true,
+      payload: {
+        enabled: true,
+        url: url.url,
+        model: model.value,
+        api_key: apiKey.value,
+        consent: true,
+      },
+    }
+  }
+  if (!rawRerankUrl || !rawRerankModel) {
+    return {
+      ok: false,
+      error: '精排地址与精排模型需同时填写，或同时留空。',
+    }
+  }
+  const rerankUrl = normalizeSettingsUrl(rawRerankUrl, '精排接口地址')
+  if (!rerankUrl.ok) return rerankUrl
+  if (rerankUrl.origin !== url.origin) {
+    return {
+      ok: false,
+      error: '精排地址必须与向量地址同源（协议、域名与端口一致）。',
+    }
+  }
+  const rerankModel = validateSettingsModelName(rawRerankModel, '精排模型名称')
+  if (!rerankModel.ok) return rerankModel
+  return {
+    ok: true,
+    payload: {
+      enabled: true,
+      url: url.url,
+      model: model.value,
+      api_key: apiKey.value,
+      consent: true,
+      rerank_url: rerankUrl.url,
+      rerank_model: rerankModel.value,
+    },
   }
 }

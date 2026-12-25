@@ -611,7 +611,7 @@ def test_v2_main_allow_online_embeddings_defaults_and_explicit_overrides(
         assert probe.json()["provider"] == "local"
         assert sf_disabled_calls == []
 
-    # 4. Production assembly (model_provider omitted) WITH configured model respects vector config.
+    # 4. Configuring chat alone does not opt into the legacy online vector service.
     mock_sf_prod, sf_prod_calls = _make_mock_siliconflow_client(monkeypatch)
     configured_model = V2ModelSettings(
         _env_file=None,
@@ -620,6 +620,32 @@ def test_v2_main_allow_online_embeddings_defaults_and_explicit_overrides(
         model_name="offline-check",
         model_key=SecretStr("sk-sanitized-test-key"),
     )
+    monkeypatch.setattr(
+        "app.rental_agent.knowledge.get_embedding_client", lambda: mock_sf_prod
+    )
+    chat_only = create_v2_app(
+        db_settings=v2_db, vector_settings=vec, model_settings=configured_model
+    )
+    with TestClient(chat_only) as client:
+        assert client.get("/api/v2/status").json()["model_configured"] is True
+        engine = client.get("/api/v2/knowledge/status").json()["rag_engine"]
+        assert engine["active_backend"] == engine["configured_provider"] == "local"
+        assert engine["fallback_reason"] == "configured_local"
+        assert engine["rerank_enabled"] is False
+        before = probe_calls
+        assert (
+            client.post("/api/v2/knowledge/embedding/test").json()["provider"]
+            == "local"
+        )
+        assert probe_calls == before
+        search = client.post(
+            f"/api/workspaces/{ws_id}/knowledge/search",
+            json={"question": "北京押金上限"},
+        )
+        assert search.json()["embedding_backend"] == "local"
+        assert sf_prod_calls == []
+
+    # 5. Explicit injection of an online client remains supported.
     app_configured_prod = create_v2_app(
         db_settings=v2_db,
         vector_settings=vec,

@@ -786,9 +786,10 @@ def test_http_save_validation_quote_conflict_import_layers_and_restart(tmp_path:
             == 409
         )
 
-        # Confirm monthly_rent_cny=3500 on the saved listing, then re-save newer snapshot -> quote conflict!
-        patched = client.patch(
-            f"/api/listings/{saved_id}", json={"monthly_rent_cny": 3500}
+        # Confirm monthly_rent_cny=3500 via V2 workspace-scoped candidate confirm route.
+        patched = client.post(
+            f"/api/workspaces/default/candidates/{saved_id}/confirm",
+            json={"monthly_rent_cny": 3500},
         )
         assert patched.status_code == 200
         assert patched.json()["confirmed_fields"]["monthly_rent_cny"]["value"] == 3500

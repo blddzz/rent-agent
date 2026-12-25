@@ -2,7 +2,6 @@
 import {
   AlertCircle,
   AlertTriangle,
-  ArrowLeft,
   ArrowUp,
   BookOpen,
   CalendarDays,
@@ -563,7 +562,7 @@ async function loadStatus() {
     const message =
       cause instanceof ApiError
         ? cause.message
-        : '无法连接 V2 服务状态接口，请检查测试应用是否已启动。'
+        : '无法连接租房服务，请确认 V2 后端已启动。'
     statusError.value = message
     controller.setModelStatus(false, message)
   }
@@ -1372,7 +1371,7 @@ onBeforeUnmount(() => {
   <header class="app-header">
     <div class="shell app-bar v2-top-bar">
       <div class="app-brand-group">
-        <a class="app-name" href="/v2.html">
+        <a class="app-name" href="/">
           <span class="taste-mark" aria-hidden="true"></span>
           <span class="app-name-text">租房 Agent</span>
         </a>
@@ -1433,10 +1432,6 @@ onBeforeUnmount(() => {
           <Settings :size="17" aria-hidden="true" />
           <span class="v2-header-tool-label">配置与评测</span>
         </button>
-        <a class="app-utility" href="/" aria-label="返回 V1">
-          <ArrowLeft :size="15" aria-hidden="true" />
-          <span class="app-utility-label">返回 V1</span>
-        </a>
         <button
           type="button"
           class="theme-toggle"

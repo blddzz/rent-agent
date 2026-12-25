@@ -4,9 +4,25 @@
 
 ## 选择入口
 
-- **体验 V2 会话**，先[安装依赖](#1-安装依赖)，再按下方 [V2 启动步骤](#v2-本机启动)操作。支持并行只读工具、逐项审批、审批后继续任务和[运行中修改要求](docs/agents/v2-task-commands.md)。本机开发页面使用独立的数据库与向量目录。
-- **体验 V1 演示**，安装依赖后双击 `start.bat` 或运行 `.\start.ps1`。一键启动指向 V1。以下功能清单、工程部署和平台登录说明沿用 V1。
-- **只验证功能**，见[验证指南](docs/agents/verification.md)。V2 有脚本模型和隔离库可供离线验收。[本机 Trace](docs/v2-local-trace.md) 默认关闭，开启后含业务原文。
+- **默认使用 V2**。先[安装依赖](#1-安装依赖)，再双击 `start.bat`。支持并行只读工具、逐项审批、审批后继续任务和[运行中修改要求](docs/v2-task-commands.md)。[启动说明](#v2-本机启动)
+- **访问旧版 V1 数据**。先停止 V2，再运行 `.\start.ps1 -LegacyV1 -OpenBrowser`。两版使用独立存储，启动 V2 不会迁移 V1 的工作区。下方标有 V1 的功能清单、工程部署和平台登录说明仅适用于旧版。
+- **离线验证**见[代码检查与评测](#代码检查与评测)。[本机 Trace](docs/v2-local-trace.md) 默认关闭，开启后含业务原文。
+
+## V2 产品全貌
+
+一次找房用一个**工作区**。可以分几次会话完成找房、比较和约看。未配置对话模型时，仍可手动管理工作区和候选房源。
+
+删除工作区会一并删除其中的会话、候选、看房草稿和已确认预约、文档、技能及记忆，应用内无法恢复。确认前请核对工作区名称以及会话和候选数量。最后一个工作区不能删除。只想移除一条记忆时，在记忆列表中单独删除并确认即可。
+
+| 想做什么 | 以在杭州找房为例 | 使用提示 |
+| --- | --- | --- |
+| 设定条件 | 长期月租上限填 4000 元。“这次看看 4500 以内的”只影响本次筛选。 | 长期上限仍为 4000 元 |
+| 查房与比较 | 可查工作区或平台。缺少必要信息的房源单列为待补全。比较已知费用和通勤估算时，仍要核实缺项。 | 核对来源与缺失项 |
+| 保存和约看 | 让助手“保存第二套，再约周六看房”时，先在审批卡核对房源，再单独确认时段。预约写入本地日程，房东仍需自己联系。 | 每步可单独批准或拒绝 |
+| 下次接着找 | 让助手记住“不住一楼”，批准后同工作区的新会话可参考这条记忆。文字冲突提示可能漏掉不同说法，仍需核实楼层。 | 只保存已确认的记忆 |
+| 查合同和法规 | 可检索法规及工作区文档，再选择是否让模型综合回答。开启在线向量检索时，建索引或重排序可能向服务商发送文档片段。 | [模型设置与资料去向](#v2-模型与检索) |
+
+**从哪里看实现**　[会话内核](backend/app/agent_core/)安排工具执行、等待审批和续跑。[租房适配层](backend/app/rental_agent/)把工作区事实和工具交给模型。[租房业务服务](backend/app/rental/)负责筛选、核算费用、校验日程和写入。会话回退可以重编消息，已经写入工作区的变更仍保留。
 
 ## V1 核心能力
 
@@ -44,7 +60,11 @@ npm.cmd --prefix frontend ci
 
 ### V2 本机启动
 
-在仓库根目录打开两个 PowerShell 终端，分别执行下列命令。两版后端默认都用 8081 端口，请按需启动一版。
+双击 `start.bat` 会自动打开 [V2 首页](http://127.0.0.1:4173/)。也可在仓库根目录运行 `.\start.ps1`，再手动打开首页。旧书签 `/v2.html` 会转到首页。按 Ctrl+C 停止服务。端口被占用时可指定 `.\start.ps1 -BackendPort 8082 -FrontendPort 4174`。
+
+默认使用独立的 SQLite 库。指定 `-DbBackend` 时只覆盖所选版本的数据库类型。V2 使用 `RENT_V2_DB_*`，选择 MySQL 时需预先启动服务并配置独立数据库。脚本仅在旧版模式下尝试拉起 V1 的本地 MySQL。
+
+开发时也可在仓库根目录打开两个 PowerShell 终端，分别执行下列命令。两版后端默认都用 8081 端口，请按需启动一版。
 
 ```powershell
 # 终端 1
@@ -58,19 +78,30 @@ Set-Location frontend
 npm.cmd run dev
 ```
 
-打开 [V2 页面](http://127.0.0.1:5173/v2.html)。Vite 默认将 `/api` 转发到 `http://127.0.0.1:8081`，若更换后端端口，启动前端前同步设置 `VITE_API_TARGET`。可在 [V2 状态页](http://127.0.0.1:8081/api/v2/status) 查看 `model_configured` 与数据库目标。
+手动启动后打开 [V2 首页](http://127.0.0.1:5173/)。Vite 默认将 `/api` 转发到 `http://127.0.0.1:8081`，若更换后端端口，启动前端前同步设置 `VITE_API_TARGET`。可在 [V2 状态页](http://127.0.0.1:8081/api/v2/status) 查看 `model_configured` 与数据库目标。
 
-V2 默认使用 `.local/rent_agent_v2.db` 和 `.local/chroma_v2`，不要指向 V1 数据。未配置模型时仍可管理工作区和候选，对话发送会禁用。V2 忽略 `RENT_AGENT_MODE`，配置模型后发送消息可能产生费用。按[环境示例](backend/.env.example)在后端 `backend/.env` 设置 `RENT_AGENT_MODEL_PROVIDER`、`RENT_AGENT_MODEL_NAME`、`RENT_AGENT_MODEL_KEY`，自定义服务另设 `RENT_AGENT_MODEL_URL`。修改后重启后端。
+V2 默认使用 `.local/rent_agent_v2.db` 和 `.local/chroma_v2`，不要指向 V1 数据。V2 忽略 `RENT_AGENT_MODE`。请保持前后端仅在本机监听，不要将个人工作台暴露到公网。
 
-### V1 一键启动（默认本地 SQLite，无需 MySQL / Redis）
+### V2 模型与检索
 
-无需打开终端敲命令，在文件管理器中直接双击项目根目录的 `start.bat`（启动就绪后会自动打开浏览器）；或在 PowerShell 运行：
+在「模型配置与评测报告」中分别设置两种服务，适用于本机 V2 的所有工作区。两项都不配，也能管理候选、查法规和自己的文档。启用外部服务可能产生费用。
+
+- **对话模型**用于聊天和综合回答。填写协议、服务基址、模型名和密钥，保存或停用后重启后端。首次通过页面设置前，仍沿用[环境示例](backend/.env.example)里的 `RENT_AGENT_MODEL_PROVIDER`、`RENT_AGENT_MODEL_NAME`、`RENT_AGENT_MODEL_KEY` 和可选的 `RENT_AGENT_MODEL_URL`。
+- **向量模型**用于检索，默认在本机处理。V1 的 `RENT_RAG_*` 配置或通用密钥不会开启 V2 在线检索。选择在线服务时填完整向量接口地址、模型名和密钥，确认资料范围后启用。重排序可选，须与向量接口同源。停用后，后续检索改用本机。
+
+在线检索会发送问题。建立索引还可能发送同一工作区其他资料的片段，重排序可能再次提交候选片段。在线失败后会回退到本地检索，之前发出的数据无法撤回。即使使用本地向量，综合回答或让助手调用知识工具也可能将问题和选中的片段交给对话模型。
+
+设置保存在后端 `backend/.env`，不要提交或分享该文件。页面不会回填密钥，改用其他服务时请重新填写。
+
+### V1 旧版启动
+
+在 PowerShell 运行以下命令，打开与旧版后端配套的页面。
 
 ```powershell
-.\start.ps1
+.\start.ps1 -LegacyV1 -OpenBrowser
 ```
 
-服务启动后打开 `http://127.0.0.1:4173/` 即可使用（首次启动自动创建并初始化 `.local/rent_agent.db` 和干净的默认工作区；如需先体验功能，可在「候选」页一键导入 6 套演示样本。如需切换到 MySQL，可运行 `.\start.ps1 -DbBackend mysql` 或在 `backend/.env` 中设置 `RENT_DB_BACKEND=mysql`）。
+旧版页面位于 `http://127.0.0.1:4173/v1.html`，需要 V1 后端。首次启动默认初始化 `.local/rent_agent.db`，可在「候选」页导入 6 套演示样本。如需切换到 MySQL，可运行 `.\start.ps1 -LegacyV1 -DbBackend mysql` 或在 `backend/.env` 中设置 `RENT_DB_BACKEND=mysql` 后以旧版模式启动。
 
 也可在两个终端分别启动：
 
@@ -79,7 +110,7 @@ V2 默认使用 `.local/rent_agent_v2.db` 和 `.local/chroma_v2`，不要指向 
 Set-Location backend
 uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8081
 
-# 终端 2：启动前端（http://127.0.0.1:4173）
+# 终端 2：启动前端（http://127.0.0.1:4173/v1.html）
 Set-Location frontend
 npm.cmd run dev -- --host 127.0.0.1 --port 4173
 ```
@@ -142,7 +173,7 @@ uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8081
 | `RENT_LISTING_SOURCE_HEADLESS` | 后台搜索默认无头运行（`true`），调试时可设为 `false`。平台连接窗口始终可见。 |
 | `RENT_LISTING_SOURCE_COOKIE_DIR` | 本地平台 Cookie 保存目录（默认 `../.local/cookies`，已被 `.gitignore` 忽略） |
 | `RENT_MAP_PROVIDER` / `RENT_MAP_AMAP_KEY` | 通勤地图：`demo`（本地演示）或 `amap`（高德地图 MCP，需填写 Web 服务 Key） |
-| `RENT_RAG_EMBEDDING_PROVIDER` / `RENT_RAG_EMBEDDING_MODEL` | 语义向量：`auto` / `siliconflow`（如 `BAAI/bge-m3`）或 `local`（离线哈希兜底），可配 `RENT_RAG_EMBEDDING_ENV_FILE` 与 `RENT_RAG_RERANK_ENABLED` |
+| `RENT_RAG_EMBEDDING_PROVIDER` / `RENT_RAG_EMBEDDING_MODEL` | V1 语义向量支持 `auto` / `siliconflow`（如 `BAAI/bge-m3`）或 `local`（离线哈希兜底），可配 `RENT_RAG_EMBEDDING_ENV_FILE` 与 `RENT_RAG_RERANK_ENABLED` |
 | `RENT_AGENT_MODE` | 对话模式：`demo`（离线回放）或 `model`（支持 `responses` / `openai` / `anthropic`） |
 
 ### 平台登录授权说明
@@ -158,6 +189,8 @@ uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8081
 
 ## 代码检查与评测
 
+评测结果在本机生成，首次运行前报告列表可能为空。
+
 ```powershell
 # 全仓库检查（Ruff + 离线 pytest（含真 SQLite 与内存 SWR 测试）+ Prettier + ESLint + vue-tsc + Vite build）
 .\check.ps1
@@ -167,4 +200,4 @@ Set-Location backend
 uv run --locked python -m evals.run --mode demo
 ```
 
-V2 离线命令见[验证指南](docs/agents/verification.md#v2-离线验收)。V1 评测改用 `--mode model` 或执行 [V2 真实模型评测](backend/evals/v2_dialogue_model.md)会访问模型服务，须另行确认调用范围与费用。
+V2 离线命令见[离线评测说明](backend/evals/v2_dialogue_offline.md)。V1 评测改用 `--mode model` 或执行 [V2 真实模型评测](backend/evals/v2_dialogue_model.md)会访问模型服务，运行前请确认服务商、数据范围和费用。

@@ -3191,7 +3191,9 @@ def resolve_write(
         if private["decision"] == "reject":
             status = "rejected"
             result = ToolExecutionResult(
-                "用户已拒绝，不要再次提出此操作。", is_error=True
+                "用户已拒绝本项。本轮不要再次提出此操作，跳过依赖它的事项。"
+                "请按原请求、最新指示和当前事实继续处理未完成的独立事项，写入仍须逐项审批。",
+                is_error=True,
             )
         elif failure:
             status = "failed"
@@ -3247,13 +3249,18 @@ def resolve_write(
         if cursor.rowcount != 1:
             raise _conflict()
         end = index + 1 if resume else len(calls)
+        skipped_content = (
+            "原计划已跳过，本调用未执行。跳过不代表用户拒绝，请重新判断。"
+            if status == "rejected"
+            else "原计划已跳过，请重新规划。"
+        )
         messages = []
         for pos in range(index, end):
             item = calls[pos]
             receipt = (
                 result
                 if pos == index
-                else ToolExecutionResult("原计划已跳过，请重新规划。", is_error=True)
+                else ToolExecutionResult(skipped_content, is_error=True)
             )
             details = (
                 public if pos == index else {"status": "skipped", "executed": False}

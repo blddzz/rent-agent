@@ -9,6 +9,7 @@ from math import hypot, isfinite, sqrt
 from threading import Lock, RLock
 from time import monotonic
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 from dotenv import dotenv_values
@@ -117,6 +118,36 @@ def _space_key(model: str) -> str:
     return f"sf-{slug or 'model'}-{digest}"
 
 
+def _endpoint_space_key(model: str, embedding_url: str) -> str:
+    raw_url = embedding_url.strip()
+    try:
+        parsed = urlsplit(raw_url)
+        scheme = parsed.scheme.lower()
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        canonical_url = raw_url.rstrip("/")
+    else:
+        default_port = {"http": 80, "https": 443}.get(scheme)
+        host_part = f"[{hostname}]" if ":" in hostname else hostname
+        netloc = (
+            f"{host_part}:{port}"
+            if port is not None and port != default_port
+            else host_part
+        )
+        query = f"?{parsed.query}" if parsed.query else ""
+        canonical_url = (
+            f"{scheme}://{netloc}{parsed.path.rstrip('/')}{query}"
+            if scheme and hostname
+            else raw_url.rstrip("/")
+        )
+    digest = hashlib.sha256(f"{canonical_url}\0{model}".encode()).hexdigest()[:16]
+    slug = re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")
+    # Keep "-v2-" absent so workspace_docs._matches_collection partitions on the suffix marker.
+    slug = slug[:20].replace("v2", "v_2").rstrip("-")
+    return f"ep-{slug or 'model'}-{digest}"
+
+
 def _finite_number(value: object) -> bool:
     return (type(value) is int or type(value) is float) and isfinite(value)
 
@@ -147,14 +178,30 @@ _PROVIDER_ERRORS = (
 
 
 class EmbeddingClient:
-    def __init__(self, settings: RagEmbeddingSettings):
+    def __init__(
+        self,
+        settings: RagEmbeddingSettings,
+        *,
+        include_endpoint_in_space: bool = False,
+    ):
         self.settings = settings
         self._request_lock = RLock()
         self._state_lock = Lock()
-        self._space_key = _space_key(settings.embedding_model)
+        self._endpoint_scoped = include_endpoint_in_space
+        self._space_key = (
+            _endpoint_space_key(settings.embedding_model, settings.embedding_url)
+            if include_endpoint_in_space
+            else _space_key(settings.embedding_model)
+        )
         self._cooldown_until = 0.0
         self.last_dimensions: int | None = None
         self.last_error: str | None = None
+
+    def with_endpoint_space(self) -> "EmbeddingClient":
+        """Return a V2 endpoint-scoped client so same-named models at different URLs never share indexes."""
+        if self._endpoint_scoped:
+            return self
+        return EmbeddingClient(self.settings, include_endpoint_in_space=True)
 
     def _fallback_reason(self) -> FallbackReason | None:
         if self.settings.embedding_provider == "local":
@@ -294,14 +341,18 @@ class EmbeddingClient:
             logger.warning("RAG rerank request failed (%s)", _error_code(error))
             return None
 
-    def status_info(self) -> RagEngineInfo:
+    def status_info(self, *, allow_online: bool = True) -> RagEngineInfo:
         with self._state_lock:
-            reason = self._fallback_reason()
+            reason: FallbackReason | None = (
+                self._fallback_reason() if allow_online else "configured_local"
+            )
             dimensions = self.last_dimensions or (
                 1024 if self.settings.embedding_model == BGE_MODEL else 0
             )
             return RagEngineInfo(
-                configured_provider=self.settings.embedding_provider,
+                configured_provider=self.settings.embedding_provider
+                if allow_online
+                else "local",
                 active_backend="local" if reason else "siliconflow",
                 embedding_model=LOCAL_MODEL
                 if reason

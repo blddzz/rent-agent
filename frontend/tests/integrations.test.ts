@@ -209,7 +209,7 @@ describe('integrations.ts validateAgentBudgetInput', () => {
 })
 
 describe('integrations.ts computeCompactionPreview', () => {
-  it('matches backend integer floor division for ADR-0004 85% -> 55% hysteresis compaction', () => {
+  it('matches backend integer floor division for 85% -> 55% hysteresis compaction', () => {
     const defaultPreview = computeCompactionPreview(32_000, 1_200)
     assert.deepEqual(defaultPreview, {
       inputBudgetTokens: 30_800,

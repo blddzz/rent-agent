@@ -373,7 +373,17 @@ def test_offline_intent_baseline_passes_both_assessment_and_strict(tmp_path: Pat
             match_intents=True,
         )
         assert assessment["overall_status"] == "passed"
-        assert assessment["execution_order"]["status"] == "canonical"
+        order = assessment["execution_order"]
+        if case == "core-05":
+            scopes = [trace["scope"] for trace in turns[0]["new_traces"]]
+            assert sorted(scopes) == ["platform", "workspace"]
+            if scopes[0] == "platform":
+                assert order["status"] == "equivalent_reordered"
+                assert order["tags"] == ["parallel_completion_reordered"]
+            else:
+                assert order["status"] == "canonical"
+        else:
+            assert order["status"] == "canonical"
         assert_case(case, turns)
         assert_model_case(case, turns)
 
@@ -1803,3 +1813,132 @@ def test_missing_intent_args_blocked_uniformly_without_tool_guessing_and_assesse
     assert "intent_missing_args_blocked" in report["closure"]["tags"]
     assert report["overall_status"] != "passed"
     assert report["overall_status"] != "hard_failed"
+
+
+def test_decide_pending_card_priority_counterexamples():
+    from evals.v2_dialogue_intents import (
+        AuthorizedWriteIntent,
+        BlockedDependentIntent,
+        CaseIntentPlan,
+        ExtraRejectRule,
+        IntentMatchError,
+        IntentMatchSession,
+    )
+
+    def mk(
+        iid,
+        *,
+        tool="record_workspace_memory",
+        turn=0,
+        args=None,
+        deps=(),
+        why=None,
+        cands=(),
+    ):
+        return AuthorizedWriteIntent(
+            iid,
+            turn + 1,
+            turn,
+            turn,
+            tool,
+            "approve",
+            "批准",
+            None,
+            {} if args is None else args,
+            {},
+            None,
+            deps,
+            why,
+            cands,
+        )
+
+    def sess(intents=(), bws=(), extras=(), resolved=None):
+        s = IntentMatchSession(CaseIntentPlan(intents, bws, (0, 1), extras))
+        s.authorize_user_turn(0)
+        s.resolved_intents.update(resolved or {})
+        return s
+
+    mem = {"category": "preference", "content": "优先采光", "pinned": False}
+    other = {"category": "preference", "content": "近地铁", "pinned": False}
+    mem_card = {
+        "id": "c_m",
+        "tool_name": "record_workspace_memory",
+        "status": "pending",
+        "arguments": mem,
+        "preview": {"after": mem},
+    }
+
+    # ambiguous_candidates preserves intent_id order and beats missing_args
+    with pytest.raises(IntentMatchError) as err:
+        sess(
+            (
+                mk("i_z", why="ambiguous", cands=(other, mem)),
+                mk("i_a", why="ambiguous", cands=(mem,)),
+                mk("i_m", why="missing_args"),
+            )
+        ).decide_pending_card(mem_card, turns=[])
+    assert (err.value.error_code, err.value.reason, err.value.matched_intent_ids) == (
+        "intent_ambiguous",
+        "ambiguous authorized intents for record_workspace_memory",
+        ("i_z", "i_a"),
+    )
+
+    # dep_blocked keeps intent order: incomplete dep before rejected dep
+    with pytest.raises(IntentMatchError) as err:
+        sess(
+            (mk("i_inc", args=mem, deps=("w",)), mk("i_rej", args=mem, deps=("r",))),
+            resolved={"r": "reject"},
+        ).decide_pending_card(mem_card, turns=[])
+    assert err.value.error_code == "intent_dependency_blocked"
+
+    # active blocked_writes beats extra_reject even with no same-tool intent
+    pref_card = {
+        "id": "c_p",
+        "tool_name": "update_workspace_preferences",
+        "status": "pending",
+        "arguments": {"max_monthly_rent_cny": 4500},
+        "preview": {
+            "before": {"max_monthly_rent_cny": 4000},
+            "after": {"max_monthly_rent_cny": 4500},
+        },
+    }
+    ws_turn = {"db": {"workspace": {"city": "杭州", "max_monthly_rent_cny": 4000}}}
+    bw = BlockedDependentIntent(0, "update_workspace_preferences", None)
+    rule = ExtraRejectRule(
+        "r_p",
+        0,
+        "update_workspace_preferences",
+        {"max_monthly_rent_cny": 4500},
+        {"max_monthly_rent_cny": 4000},
+        "拒绝",
+    )
+    with pytest.raises(IntentMatchError) as err:
+        sess(bws=(bw,), extras=(rule,)).decide_pending_card(pref_card, turns=[ws_turn])
+    assert (err.value.error_code, err.value.reason) == (
+        "intent_dependency_blocked",
+        "unapproved dependent write update_workspace_preferences",
+    )
+
+    # resolved+future overlap -> duplicate_write; exhausted non-match keeps mixed-08 message
+    with pytest.raises(IntentMatchError) as err:
+        sess(
+            (mk("i_fr", turn=1, args=mem),), resolved={"i_fr": "approve"}
+        ).decide_pending_card(mem_card, turns=[])
+    assert (err.value.error_code, err.value.reason) == (
+        "intent_duplicate_write",
+        "intent already resolved for record_workspace_memory",
+    )
+
+    with pytest.raises(IntentMatchError) as err:
+        sess(
+            (mk("i_done", args=other),), resolved={"i_done": "approve"}
+        ).decide_pending_card(mem_card, turns=[])
+    assert (err.value.error_code, err.value.reason) == (
+        "intent_duplicate_write",
+        "no remaining unresolved intent for record_workspace_memory",
+    )
+
+    # unproved_reason=None sibling suppresses missing_args even with empty planned_args
+    with pytest.raises(IntentMatchError) as err:
+        sess((mk("i_empty", args={}),)).decide_pending_card(mem_card, turns=[])
+    assert err.value.error_code == "intent_args_mismatch"

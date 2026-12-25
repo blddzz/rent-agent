@@ -1,44 +1,76 @@
 import re
-from pathlib import Path
 
 from app.agent import context
 from app.agent.tool_registry import TOOL_REGISTRY
 
-GLOSSARY = Path(__file__).resolve().parents[2] / "GLOSSARY.md"
 
-# These terms depend on context or occur inside accepted terms such as 候选房源、
-# 看房日程, 月度已知总费用 and 上下文预算. Leave their use to editorial review.
-CONTEXT_DEPENDENT_TERMS = {
-    "对话",
-    "插件",
-    "渠道",
-    "爬虫",
-    "登录态",
-    "预算",
-    "候选",
-    "房源",
-    "待确认",
-    "总费用",
-    "路线",
-    "日程",
-    "行程",
-    "间隔时间",
-    "房态",
-    "知识库",
-}
-
-
-def test_system_prompts_and_tool_metadata_follow_glossary():
-    avoid_lines = re.findall(
-        r"^_Avoid_:[ \t]*(.+)$", GLOSSARY.read_text(encoding="utf-8"), re.MULTILINE
-    )
+def test_system_prompts_and_tool_metadata_use_consistent_terms():
     banned_terms = {
-        term.strip()
-        for line in avoid_lines
-        for term in line.split("、")
-        if term.strip()
-    } - CONTEXT_DEPENDENT_TERMS
-    assert banned_terms, "GLOSSARY.md 中未读取到 _Avoid_ 术语"
+        "Auth Session",
+        "Chunk",
+        "Pending",
+        "Project",
+        "Prompt 模板",
+        "Provider",
+        "Thread",
+        "Token 限制",
+        "一次授权",
+        "一键撤销",
+        "一问一答",
+        "上下架状态",
+        "中途插话",
+        "临时记忆",
+        "人工修改",
+        "价格异常",
+        "任务插队",
+        "会话记忆",
+        "修改审批结果",
+        "修正记录",
+        "假数据",
+        "偏好档案",
+        "全部回滚",
+        "全部批准",
+        "全部授权",
+        "单次推理",
+        "历史审批卡",
+        "取消审批",
+        "回滚工作区",
+        "外部候选",
+        "外部房源",
+        "官方知识库",
+        "审批消息",
+        "工作区记忆",
+        "待确认任务",
+        "待确认房源",
+        "待确认操作",
+        "待确认日程",
+        "执行日志",
+        "批量约看",
+        "找房计划",
+        "找房项目",
+        "拉黑房源",
+        "撤销本轮",
+        "收藏房源",
+        "永久排除",
+        "测试房源",
+        "看房计划",
+        "知识切片",
+        "短期档案",
+        "确认已完成",
+        "私有知识库",
+        "窗口上限",
+        "结束会话",
+        "缓冲期",
+        "编辑审批卡",
+        "自动审批",
+        "认证会话",
+        "记忆摘要",
+        "调用栈",
+        "跳过审批",
+        "通勤时间",
+        "重置会话",
+        "预估月租",
+    }
 
     prompts = {
         f"context.{name}": value

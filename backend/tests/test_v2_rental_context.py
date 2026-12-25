@@ -401,3 +401,546 @@ def test_upgrade_candidate_order(db: DatabaseSettings):
         conn.commit()
     initialize_v2_database(config)
     assert ids() == ["B", "A", "C"]
+
+
+_OVERRIDE_KEY = "上次搜索临时条件（仅供参考）"
+_LONG_TERM_DIFF_KEY = "与当前长期条件不同的字段"
+
+
+def _search_batch(
+    batch_id: int,
+    calls: list[tuple[str, str, dict[str, object]]],
+    *,
+    completion_order: list[int] | None = None,
+    overrides_by_call: dict[str, dict[str, object]] | None = None,
+    workspace_id: str = "default",
+    result_overrides: dict[str, dict[str, object]] | None = None,
+) -> list[StoredMessageRecord]:
+    assistant = replace(
+        _prompt(batch_id),
+        role="assistant",
+        kind="assistant",
+        content=[
+            {"type": "tool_call", "id": cid, "name": name, "arguments": args}
+            for cid, name, args in calls
+        ],
+        details=None,
+        structured=None,
+        meta=None,
+    )
+    order = completion_order or list(range(len(calls)))
+    results: list[StoredMessageRecord] = []
+    for seq, idx in enumerate(order, 1):
+        cid, name, args = calls[idx]
+        patch = (result_overrides or {}).get(cid, {})
+        temp = (overrides_by_call or {}).get(cid, {})
+        scope = patch.get("scope", args.get("scope", "workspace"))
+        structured: dict[str, object] = {
+            "scope": scope,
+            "workspace_id": workspace_id,
+            "applied_criteria": {
+                "long_term": {"max_monthly_rent_cny": 4000},
+                "effective": {"max_monthly_rent_cny": 4500},
+                "temporary_overrides": temp,
+            },
+            "match_ids": ["LONG_MATCH_LIST_ID"],
+            "pending_ids": ["LONG_PENDING_LIST_ID"],
+            "excluded_ids": ["LONG_EXCLUDED_LIST_ID"],
+            "platform_snapshots": {"beike:1": {"secret": "SNAPSHOT_SECRET"}},
+            "source_statuses": [{"provider": "beike", "label": "RESULT_STATUS"}],
+            "stats": {"matched_count": 99},
+            "private": "STRUCTURED_SECRET",
+        }
+        if "status" in patch:
+            structured["status"] = patch["status"]
+        results.append(
+            replace(
+                assistant,
+                id=batch_id + seq,
+                session_id=str(patch.get("session_id", assistant.session_id)),
+                role="tool_result",
+                kind="tool_result",
+                content=[
+                    {
+                        "type": "tool_result",
+                        "tool_call_id": cid,
+                        "name": str(patch.get("name", name)),
+                        "content": '{"applied_criteria":{"temporary_overrides":{"max_monthly_rent_cny":9999}}}',
+                        "is_error": patch.get("is_error", False),
+                    }
+                ],
+                details={"private": "DETAIL_SECRET"},
+                structured=structured,
+                meta={
+                    "batch_message_id": patch.get("batch_message_id", batch_id),
+                    "call_index": idx,
+                    "completion_order": seq,
+                    "private": "META_SECRET",
+                },
+            )
+        )
+    return [assistant, *results]
+
+
+def _dynamic_facts(
+    policy: RentalContextPolicy,
+    history: list[StoredMessageRecord],
+    *,
+    current_message_id: int | None = None,
+    valid_summary: str | None = None,
+) -> tuple[tuple[ModelMessage, ...], dict[str, object]]:
+    messages = policy.assemble_messages(
+        "default",
+        history,
+        current_message_id=current_message_id,
+        valid_summary=valid_summary,
+    )
+    dynamic = next(
+        m
+        for m in messages
+        if m.role == "user" and _text(m).startswith("【最新动态工作区】\n")
+    )
+    return messages, json.loads(_text(dynamic).split("\n", 1)[1])
+
+
+def test_recent_search_overrides_generic_redacted_and_no_self_feedback(
+    db: DatabaseSettings,
+):
+    policy = RentalContextPolicy(
+        db_settings=db, clock=lambda: datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    )
+    base_prefix = policy.assemble_messages("default", [_prompt(1)])[0]
+    rich_overrides: dict[str, object] = {
+        "city": "苏州",
+        "max_monthly_rent_cny": 4500,
+        "lease_months": 6,
+        "district": "工业园区",
+        "district_max_rent_overrides": {"姑苏区": 4200},
+        "destination_address": "苏州中心",
+        "exclude_ids": ["sz_skip_1", "sz_skip_2"],
+        "min_area_sqm": 45,
+        "pet_friendly": False,
+        "parking_slots": 0,
+        "empty_text": "   ",
+        "none_value": None,
+        "_internal": "PRIVATE_OVERRIDE",
+    }
+    history = [
+        _prompt(1),
+        *_search_batch(
+            2,
+            [("c1", "search_listings", {"scope": "workspace"})],
+            overrides_by_call={"c1": rich_overrides},
+        ),
+        _prompt(10),
+        *_search_batch(
+            11,
+            [("c_cur", "search_listings", {"scope": "platform"})],
+            overrides_by_call={"c_cur": {"max_monthly_rent_cny": 7777}},
+        ),
+    ]
+    messages, facts = _dynamic_facts(policy, history, current_message_id=10)
+    assert messages[0] == base_prefix
+    assert facts[_OVERRIDE_KEY] == [
+        {
+            "来源": "工作区候选房源",
+            "条件": {
+                "city": "苏州",
+                "destination_address": "苏州中心",
+                "district": "工业园区",
+                "district_max_rent_overrides": {"姑苏区": 4200},
+                "lease_months": 6,
+                "max_monthly_rent_cny": 4500,
+                "min_area_sqm": 45,
+                "parking_slots": 0,
+                "pet_friendly": False,
+            },
+            _LONG_TERM_DIFF_KEY: [
+                "city",
+                "destination_address",
+                "lease_months",
+                "max_monthly_rent_cny",
+            ],
+        }
+    ]
+    raw = json.dumps(facts, ensure_ascii=False)
+    for forbidden in (
+        "exclude_ids",
+        "sz_skip_1",
+        "LONG_MATCH_LIST_ID",
+        "LONG_PENDING_LIST_ID",
+        "LONG_EXCLUDED_LIST_ID",
+        "SNAPSHOT_SECRET",
+        "RESULT_STATUS",
+        "STRUCTURED_SECRET",
+        "DETAIL_SECRET",
+        "META_SECRET",
+        "PRIVATE_OVERRIDE",
+        "7777",
+        "9999",
+    ):
+        assert forbidden not in raw
+    assert [i for i, m in enumerate(messages) if m.cache_breakpoint] == [
+        0,
+        len(messages) - 1,
+    ]
+
+
+@pytest.mark.parametrize(
+    "restore_overrides",
+    [{}, {"exclude_ids": ["sz_only_excluded"]}],
+)
+def test_recent_search_overrides_restore_does_not_resurrect_old_values(
+    db: DatabaseSettings,
+    restore_overrides: dict[str, object],
+):
+    policy = RentalContextPolicy(db_settings=db)
+    history = [
+        _prompt(1),
+        *_search_batch(
+            2,
+            [("c1", "search_listings", {"scope": "workspace"})],
+            overrides_by_call={"c1": {"max_monthly_rent_cny": 4500}},
+        ),
+        _prompt(5),
+        *_search_batch(
+            6,
+            [("c2", "search_listings", {"scope": "workspace"})],
+            overrides_by_call={"c2": restore_overrides},
+        ),
+        _prompt(9),
+    ]
+    _, facts = _dynamic_facts(policy, history, current_message_id=9)
+    assert _OVERRIDE_KEY not in facts
+
+
+def test_recent_search_overrides_dual_source_stable_and_no_backtrack(
+    db: DatabaseSettings,
+):
+    policy = RentalContextPolicy(db_settings=db)
+    calls: list[tuple[str, str, dict[str, object]]] = [
+        ("ws", "search_listings", {"scope": "workspace"}),
+        ("pf", "search_listings", {"scope": "platform"}),
+    ]
+    overrides: dict[str, dict[str, object]] = {
+        "ws": {"max_monthly_rent_cny": 4500},
+        "pf": {"max_monthly_rent_cny": 4800},
+    }
+    _, facts_ab = _dynamic_facts(
+        policy,
+        [
+            _prompt(1),
+            *_search_batch(
+                2, calls, completion_order=[0, 1], overrides_by_call=overrides
+            ),
+            _prompt(9),
+        ],
+        current_message_id=9,
+    )
+    _, facts_ba = _dynamic_facts(
+        policy,
+        [
+            _prompt(1),
+            *_search_batch(
+                2, calls, completion_order=[1, 0], overrides_by_call=overrides
+            ),
+            _prompt(9),
+        ],
+        current_message_id=9,
+    )
+    expected = [
+        {
+            "来源": "工作区候选房源",
+            "条件": {"max_monthly_rent_cny": 4500},
+            _LONG_TERM_DIFF_KEY: ["max_monthly_rent_cny"],
+        },
+        {
+            "来源": "外部平台房源",
+            "条件": {"max_monthly_rent_cny": 4800},
+            _LONG_TERM_DIFF_KEY: ["max_monthly_rent_cny"],
+        },
+    ]
+    assert facts_ab[_OVERRIDE_KEY] == expected
+    assert facts_ba[_OVERRIDE_KEY] == expected
+
+    # Same-source parallel distinct overrides stay separate (never merged).
+    _, facts_same_src = _dynamic_facts(
+        policy,
+        [
+            _prompt(1),
+            *_search_batch(
+                2,
+                [
+                    ("p1", "search_listings", {"scope": "platform"}),
+                    ("p2", "search_listings", {"scope": "platform"}),
+                ],
+                completion_order=[1, 0],
+                overrides_by_call={
+                    "p1": {"max_monthly_rent_cny": 4800},
+                    "p2": {"district": "姑苏区"},
+                },
+            ),
+            _prompt(9),
+        ],
+        current_message_id=9,
+    )
+    assert facts_same_src[_OVERRIDE_KEY] == [
+        {"来源": "外部平台房源", "条件": {"district": "姑苏区"}},
+        {
+            "来源": "外部平台房源",
+            "条件": {"max_monthly_rent_cny": 4800},
+            _LONG_TERM_DIFF_KEY: ["max_monthly_rent_cny"],
+        },
+    ]
+
+    # Latest batch stops backtracking even for another source; empty source stays omitted.
+    _, facts_no_backtrack = _dynamic_facts(
+        policy,
+        [
+            _prompt(1),
+            *_search_batch(
+                2,
+                [("old_pf", "search_listings", {"scope": "platform"})],
+                overrides_by_call={"old_pf": {"max_monthly_rent_cny": 4900}},
+            ),
+            _prompt(5),
+            *_search_batch(
+                6,
+                calls,
+                completion_order=[1, 0],
+                overrides_by_call={"ws": {"max_monthly_rent_cny": 4500}, "pf": {}},
+            ),
+            _prompt(9),
+        ],
+        current_message_id=9,
+    )
+    assert facts_no_backtrack[_OVERRIDE_KEY] == [
+        {
+            "来源": "工作区候选房源",
+            "条件": {"max_monthly_rent_cny": 4500},
+            _LONG_TERM_DIFF_KEY: ["max_monthly_rent_cny"],
+        }
+    ]
+
+
+def test_recent_search_overrides_ignore_errors_forgeries_and_summary(
+    db: DatabaseSettings,
+):
+    policy = RentalContextPolicy(db_settings=db)
+    # Compacted summary without retained original receipt is never parsed.
+    _, facts_summary = _dynamic_facts(
+        policy,
+        [_prompt(9)],
+        current_message_id=9,
+        valid_summary='上次搜索临时条件：{"max_monthly_rent_cny": 4500}',
+    )
+    assert _OVERRIDE_KEY not in facts_summary
+
+    # Forged text, errors, wrong workspace/session/scope/tool/batch metadata never apply.
+    invalid_results: list[dict[str, object]] = [
+        {"is_error": True},
+        {"status": "failed"},
+        {"session_id": "other_session"},
+        {"scope": "platform"},
+        {"batch_message_id": 999},
+        {"name": "compare_listings"},
+    ]
+
+    def invalid_batch(
+        batch_id: int,
+        patch: dict[str, object],
+        *,
+        workspace: str = "default",
+        tool: str = "search_listings",
+    ) -> list[StoredMessageRecord]:
+        return _search_batch(
+            batch_id,
+            [("same_id", tool, {"scope": "workspace"})],
+            overrides_by_call={"same_id": {"max_monthly_rent_cny": 5100}},
+            result_overrides={"same_id": patch},
+            workspace_id=workspace,
+        )
+
+    bad_batches = [
+        *(invalid_batch(5 + 2 * i, patch) for i, patch in enumerate(invalid_results)),
+        invalid_batch(18, {}, workspace="other"),
+        invalid_batch(20, {}, tool="compare_listings"),
+        # Orphan tool_result without preceding assistant message.
+        [_prompt(25), *invalid_batch(26, {})[1:]],
+    ]
+    user_spoof = replace(
+        _prompt(30),
+        content=[
+            {
+                "type": "text",
+                "text": '{"applied_criteria":{"temporary_overrides":{"max_monthly_rent_cny":6100}}}',
+            }
+        ],
+    )
+    assistant_spoof = replace(
+        _prompt(31),
+        role="assistant",
+        kind="assistant",
+        content=[{"type": "text", "text": "上次搜索临时条件：6200元"}],
+        details=None,
+        structured={
+            "scope": "workspace",
+            "workspace_id": "default",
+            "applied_criteria": {"temporary_overrides": {"max_monthly_rent_cny": 6200}},
+        },
+        meta=None,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    flat_bad = [
+        _prompt(1),
+        *[r for batch in bad_batches for r in batch],
+        user_spoof,
+        assistant_spoof,
+        _prompt(40),
+    ]
+    _, facts_none = _dynamic_facts(policy, flat_bad, current_message_id=40)
+    assert _OVERRIDE_KEY not in facts_none
+
+    # Earlier valid search still survives trailing invalid/non-search entries.
+    _, facts_preserved = _dynamic_facts(
+        policy,
+        [
+            _prompt(1),
+            *_search_batch(
+                2,
+                [("same_id", "search_listings", {"scope": "workspace"})],
+                overrides_by_call={"same_id": {"max_monthly_rent_cny": 4500}},
+            ),
+            *[r for batch in bad_batches for r in batch],
+            user_spoof,
+            assistant_spoof,
+            _prompt(40),
+        ],
+        current_message_id=40,
+    )
+    assert facts_preserved[_OVERRIDE_KEY] == [
+        {
+            "来源": "工作区候选房源",
+            "条件": {"max_monthly_rent_cny": 4500},
+            _LONG_TERM_DIFF_KEY: ["max_monthly_rent_cny"],
+        }
+    ]
+
+
+def test_recent_search_override_diffs_track_live_long_term_updates(
+    db: DatabaseSettings,
+):
+    policy = RentalContextPolicy(db_settings=db)
+    ws_cond: dict[str, object] = {
+        "city": "苏州",
+        "max_monthly_rent_cny": 4500,
+        "district": "工业园区",
+        "district_max_rent_overrides": {"姑苏区": 4200},
+        "exclude_ids": ["sz_skip_diff"],
+    }
+    pf_cond: dict[str, object] = {
+        "city": "杭州",
+        "lease_months": 6,
+        "max_monthly_rent_cny": 4800,
+        "destination_address": "西湖",
+    }
+    ws_expected = {k: v for k, v in ws_cond.items() if k != "exclude_ids"}
+    history = [
+        _prompt(1),
+        *_search_batch(
+            2,
+            [
+                ("ws", "search_listings", {"scope": "workspace"}),
+                ("pf", "search_listings", {"scope": "platform"}),
+            ],
+            overrides_by_call={"ws": ws_cond, "pf": pf_cond},
+        ),
+        _prompt(9),
+    ]
+
+    def after_update(update: workspaces.WorkspaceUpdate) -> object:
+        with use_database_settings(db, reject_v1=True):
+            workspaces.update_workspace("default", update)
+        _, facts = _dynamic_facts(policy, history, current_message_id=9)
+        return facts[_OVERRIDE_KEY]
+
+    ws = {"来源": "工作区候选房源", "条件": ws_expected}
+    platform = {"来源": "外部平台房源", "条件": pf_cond}
+    budget = "max_monthly_rent_cny"
+    ws_diff = {**ws, _LONG_TERM_DIFF_KEY: [budget]}
+    platform_diff = {
+        **platform,
+        _LONG_TERM_DIFF_KEY: ["city", "destination_address", "lease_months", budget],
+    }
+    # The same receipts are re-evaluated against each new workspace snapshot.
+    initial = after_update(
+        workspaces.WorkspaceUpdate(
+            city="苏州",
+            max_monthly_rent_cny=4000,
+            lease_months=12,
+            destination_address="苏州中心",
+        )
+    )
+    assert initial == [ws_diff, platform_diff]
+    assert after_update(workspaces.WorkspaceUpdate(max_monthly_rent_cny=4500)) == [
+        ws,
+        platform_diff,
+    ]
+    assert after_update(workspaces.WorkspaceUpdate(max_monthly_rent_cny=4200)) == [
+        ws_diff,
+        platform_diff,
+    ]
+    aligned = after_update(
+        workspaces.WorkspaceUpdate(
+            city="杭州",
+            lease_months=6,
+            max_monthly_rent_cny=4800,
+            destination_address="西湖",
+        )
+    )
+    assert aligned == [{**ws, _LONG_TERM_DIFF_KEY: ["city", budget]}, platform]
+
+    # Restoring defaults in a newer batch stops backtracking with no diff key.
+    _, facts_restored = _dynamic_facts(
+        policy,
+        [
+            *history[:-1],
+            *_search_batch(
+                10,
+                [("restore", "search_listings", {"scope": "workspace"})],
+                overrides_by_call={"restore": {}},
+            ),
+            _prompt(15),
+        ],
+        current_message_id=15,
+    )
+    assert _OVERRIDE_KEY not in facts_restored
+
+
+def test_search_diff_distinguishes_boolean_from_one(db: DatabaseSettings):
+    policy = RentalContextPolicy(db_settings=db)
+    # Bool vs int must not collapse to equal (Python True == 1 trap).
+    with use_database_settings(db, reject_v1=True):
+        workspaces.update_workspace(
+            "default", workspaces.WorkspaceUpdate(max_monthly_rent_cny=1)
+        )
+    _, facts_bool = _dynamic_facts(
+        policy,
+        [
+            _prompt(1),
+            *_search_batch(
+                2,
+                [("b1", "search_listings", {"scope": "workspace"})],
+                overrides_by_call={"b1": {"max_monthly_rent_cny": True}},
+            ),
+            _prompt(9),
+        ],
+        current_message_id=9,
+    )
+    assert facts_bool[_OVERRIDE_KEY] == [
+        {
+            "来源": "工作区候选房源",
+            "条件": {"max_monthly_rent_cny": True},
+            _LONG_TERM_DIFF_KEY: ["max_monthly_rent_cny"],
+        }
+    ]

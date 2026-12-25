@@ -20,12 +20,19 @@ import {
 } from 'vue'
 import { isAbortError } from '../../http'
 import { useModalDialog } from '../../useModalDialog'
-import { fetchV2Evaluation, fetchV2ModelConfig } from './api'
+import {
+  ModelSettingsApiError,
+  fetchV2Evaluation,
+  fetchV2ModelConfig,
+  fetchV2ModelSettings,
+} from './api'
 import type {
   ConfigEvalTab,
   SafeEvaluationResult,
   SafeModelConfigSummary,
+  SafeModelSettingsStatus,
 } from './types'
+import V2ModelSettingsSection from './V2ModelSettingsSection.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -48,6 +55,10 @@ const evalPanelId = useId()
 
 const modelTabRef = useTemplateRef<HTMLButtonElement>('model-tab')
 const evalTabRef = useTemplateRef<HTMLButtonElement>('eval-tab')
+const settingsSectionRef =
+  useTemplateRef<InstanceType<typeof V2ModelSettingsSection>>(
+    'settings-section',
+  )
 
 const activeTab = ref<ConfigEvalTab>(props.initialTab)
 
@@ -55,11 +66,17 @@ const modelConfig = ref<SafeModelConfigSummary | null>(null)
 const modelLoading = ref(false)
 const modelError = ref('')
 
+const modelSettings = ref<SafeModelSettingsStatus | null>(null)
+const settingsLoading = ref(false)
+const settingsError = ref('')
+
 const evalResult = ref<SafeEvaluationResult | null>(null)
 const evalLoading = ref(false)
 const evalError = ref('')
 
 let modelAbort: AbortController | null = null
+let settingsAbort: AbortController | null = null
+let settingsSeq = 0
 let evalAbort: AbortController | null = null
 let disposed = false
 
@@ -86,8 +103,61 @@ const budgetRangeText = computed(() => {
 function abortRequests() {
   modelAbort?.abort()
   modelAbort = null
+  settingsSeq += 1
+  settingsAbort?.abort()
+  settingsAbort = null
   evalAbort?.abort()
   evalAbort = null
+}
+
+async function loadModelSettings() {
+  settingsAbort?.abort()
+  const ac = new AbortController()
+  const seq = ++settingsSeq
+  settingsAbort = ac
+  settingsLoading.value = true
+  settingsError.value = ''
+  try {
+    const data = await fetchV2ModelSettings(ac.signal)
+    if (
+      disposed ||
+      ac.signal.aborted ||
+      settingsAbort !== ac ||
+      seq !== settingsSeq
+    ) {
+      return
+    }
+    modelSettings.value = data
+  } catch (cause) {
+    if (
+      disposed ||
+      ac.signal.aborted ||
+      settingsAbort !== ac ||
+      seq !== settingsSeq ||
+      isAbortError(cause)
+    ) {
+      return
+    }
+    modelSettings.value = null
+    settingsError.value =
+      cause instanceof ModelSettingsApiError
+        ? cause.message
+        : '无法读取本机模型设置状态。'
+  } finally {
+    if (!disposed && settingsAbort === ac && seq === settingsSeq) {
+      settingsLoading.value = false
+      settingsAbort = null
+    }
+  }
+}
+
+function handleSettingsUpdated(next: SafeModelSettingsStatus) {
+  settingsSeq += 1
+  settingsAbort?.abort()
+  settingsAbort = null
+  settingsLoading.value = false
+  settingsError.value = ''
+  modelSettings.value = next
 }
 
 async function loadModelConfig() {
@@ -135,9 +205,13 @@ async function loadEvaluation() {
 }
 
 function selectTab(tab: ConfigEvalTab) {
+  if (tab !== 'model') {
+    settingsSectionRef.value?.clearSecrets()
+  }
   activeTab.value = tab
-  if (tab === 'model' && !modelConfig.value && !modelLoading.value) {
-    void loadModelConfig()
+  if (tab === 'model') {
+    if (!modelConfig.value && !modelLoading.value) void loadModelConfig()
+    if (!modelSettings.value && !settingsLoading.value) void loadModelSettings()
   }
   if (tab === 'evaluation' && !evalResult.value && !evalLoading.value) {
     void loadEvaluation()
@@ -165,12 +239,14 @@ function handleTabKeydown(event: KeyboardEvent) {
 function handleRefreshActive() {
   if (activeTab.value === 'model') {
     void loadModelConfig()
+    void loadModelSettings()
   } else {
     void loadEvaluation()
   }
 }
 
 function handleDismiss() {
+  settingsSectionRef.value?.clearSecrets()
   abortRequests()
   emit('close')
 }
@@ -183,6 +259,7 @@ const { close, dismissBackdrop, dismissOnCancel } = useModalDialog(
 onMounted(() => {
   if (activeTab.value === 'model') {
     void loadModelConfig()
+    void loadModelSettings()
   } else {
     void loadEvaluation()
   }
@@ -190,6 +267,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  settingsSectionRef.value?.clearSecrets()
   abortRequests()
 })
 </script>
@@ -208,10 +286,10 @@ onBeforeUnmount(() => {
           <div class="v2-cfg-title-row">
             <Cpu :size="18" class="v2-cfg-head-icon" aria-hidden="true" />
             <h2 :id="titleId" class="v2-cfg-title">模型配置与评测报告</h2>
-            <span class="v2-cfg-pill">只读</span>
+            <span class="v2-cfg-pill is-accent">本机设置</span>
           </div>
           <p class="v2-cfg-sub">
-            仅展示脱敏后的安全字段摘要，不读取或展示密钥、本地路径及原始明细。
+            管理本机对话与在线向量设置，并查看脱敏运行状态与评测摘要；不回显密钥、本地路径及原始明细。
           </p>
         </div>
 
@@ -263,13 +341,20 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="v2-cfg-refresh-btn"
-          :disabled="activeTab === 'model' ? modelLoading : evalLoading"
+          :disabled="
+            activeTab === 'model'
+              ? modelLoading || settingsLoading
+              : evalLoading
+          "
           @click="handleRefreshActive"
         >
           <RotateCcw
             :size="13"
             :class="{
-              'v2-cfg-spin': activeTab === 'model' ? modelLoading : evalLoading,
+              'v2-cfg-spin':
+                activeTab === 'model'
+                  ? modelLoading || settingsLoading
+                  : evalLoading,
             }"
             aria-hidden="true"
           />
@@ -286,6 +371,22 @@ onBeforeUnmount(() => {
           :aria-labelledby="modelTabId"
           class="v2-cfg-section"
         >
+          <div
+            v-if="modelSettings?.restartRequired"
+            class="v2-cfg-banner is-warning"
+            role="status"
+          >
+            <AlertTriangle :size="15" aria-hidden="true" />
+            <div class="v2-cfg-banner-copy">
+              <strong>对话模型设置已变更，重启后端服务后生效</strong>
+              <span>
+                下方“当前运行对话状态”仍显示重启前的运行配置；向量与重排序设置保存后即时生效。
+              </span>
+            </div>
+          </div>
+
+          <h3 class="v2-cfg-subhead">当前运行对话状态与预算</h3>
+
           <div v-if="modelLoading" class="v2-cfg-state" role="status">
             <Loader2 :size="17" class="v2-cfg-spin" aria-hidden="true" />
             <span>正在读取模型配置摘要…</span>
@@ -319,14 +420,14 @@ onBeforeUnmount(() => {
                 <strong>
                   {{
                     modelConfig.modelConfigured
-                      ? '已配置对话模型'
-                      : '未配置对话模型（发送已禁用）'
+                      ? '当前运行：已配置对话模型'
+                      : '当前运行：未配置对话模型（发送已禁用）'
                   }}
                 </strong>
                 <span v-if="!modelConfig.modelConfigured">
                   {{
                     modelConfig.modelConfigHint ||
-                    '请在后端环境变量中补全对话模型配置后重启服务；工作区、房源、日程与本地法规检索仍可使用。'
+                    '可在下方“本机模型设置”配置并重启服务；工作区、房源、日程与法规文档检索仍可使用。'
                   }}
                 </span>
                 <span v-else>
@@ -403,6 +504,15 @@ onBeforeUnmount(() => {
           <div v-else class="v2-cfg-state">
             <span>暂未加载配置摘要，请点击“重新读取”。</span>
           </div>
+
+          <V2ModelSettingsSection
+            ref="settings-section"
+            :status="modelSettings"
+            :status-loading="settingsLoading"
+            :status-error="settingsError"
+            @updated="handleSettingsUpdated"
+            @retry-status="loadModelSettings"
+          />
         </section>
 
         <!-- Tab 2: Evaluation Reports -->
@@ -816,6 +926,13 @@ onBeforeUnmount(() => {
   font-size: 0.75rem;
   color: var(--muted);
   line-height: 1.45;
+}
+
+.v2-cfg-subhead {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 660;
+  color: var(--ink);
 }
 
 .v2-cfg-state,

@@ -52,6 +52,8 @@ import {
   DEFAULT_NO_MODEL_HINT,
   formatEvidenceDateLabel,
   formatFallbackReason,
+  formatRagEngineStatusLabel,
+  formatRetrievalBackendNotice,
   formatRetrievalMeta,
   isHighlightedDocumentChunk,
   isQueryResultStale,
@@ -126,6 +128,10 @@ const citedIdSet = computed(() => {
   return new Set(assessment.verifiedCitations.map((item) => item.id))
 })
 
+const ragEngineStatus = computed(() =>
+  formatRagEngineStatusLabel(panelState.value.status?.rag_engine),
+)
+
 const retrievalMetaChips = computed(() => {
   const current = activeResult.value
   if (!current) return []
@@ -133,7 +139,19 @@ const retrievalMetaChips = computed(() => {
     retrieval_mode: current.retrieval_mode,
     embedding_backend: current.embedding_backend,
     reranked: current.reranked,
+    configured_provider: panelState.value.resultEngine?.configured_provider,
+    fallback_reason: panelState.value.resultEngine?.fallback_reason,
   })
+})
+
+const retrievalBackendNotice = computed(() => {
+  const current = activeResult.value
+  if (!current) return ''
+  return formatRetrievalBackendNotice(
+    current.embedding_backend,
+    panelState.value.resultEngine?.configured_provider,
+    panelState.value.resultEngine?.fallback_reason,
+  )
 })
 
 const fallbackReasonText = computed(() =>
@@ -167,10 +185,10 @@ const synthesisDisabledHint = computed(() => {
   }
   if (panelState.value.synthesisAvailable === null) {
     return panelState.value.statusError
-      ? `暂无法确认模型状态：${panelState.value.statusError}；仍可使用“检索证据”查阅本地资料。`
+      ? `暂无法确认模型状态：${panelState.value.statusError}；仍可使用“检索证据”查阅法规与文档。`
       : '正在核对模型配置状态；确认可用后才可点击综合回答，仍可先使用“检索证据”。'
   }
-  return '仅在点击“综合回答”时调用对话模型；检索证据不调用对话模型。'
+  return '点击“综合回答”时，所选证据片段会发送至对话模型服务；“检索证据”不调用对话模型。'
 })
 
 function resetLocalUi() {
@@ -428,12 +446,15 @@ function setPasteDocType(kind: DocType) {
               法规语料 {{ panelState.status.source_count }} 份 ·
               {{ panelState.status.passage_count }} 条
             </span>
-            <span v-if="panelState.status" class="v2-kb-chip">
-              {{
-                panelState.status.rag_engine.active_backend === 'local'
-                  ? '本地向量'
-                  : 'SiliconFlow 向量'
-              }}
+            <span
+              v-if="panelState.status"
+              class="v2-kb-chip"
+              :class="{
+                'is-warning': ragEngineStatus.tone === 'warning',
+                'is-accent': ragEngineStatus.tone === 'accent',
+              }"
+            >
+              {{ ragEngineStatus.label }}
             </span>
             <span
               class="v2-kb-chip"
@@ -471,6 +492,18 @@ function setPasteDocType(kind: DocType) {
           <X :size="18" aria-hidden="true" />
         </button>
       </header>
+
+      <div
+        v-if="panelState.status && ragEngineStatus.tone !== 'neutral'"
+        class="v2-kb-banner"
+        :class="ragEngineStatus.tone === 'warning' ? 'is-warning' : 'is-accent'"
+        role="note"
+      >
+        <AlertTriangle :size="15" aria-hidden="true" />
+        <div class="v2-kb-banner-copy">
+          <span>{{ ragEngineStatus.note }}</span>
+        </div>
+      </div>
 
       <div
         v-if="panelState.synthesisAvailable === false"
@@ -609,7 +642,7 @@ function setPasteDocType(kind: DocType) {
                     :disabled="panelState.queryLoading"
                     @change="onRerankChange"
                   />
-                  <span>启用重排序（如服务端可用）</span>
+                  <span>启用重排序（服务端启用时发送候选片段）</span>
                 </label>
                 <p v-if="fallbackReasonText" class="v2-kb-muted-note">
                   {{ fallbackReasonText }}
@@ -681,7 +714,7 @@ function setPasteDocType(kind: DocType) {
               {{
                 panelState.queryModeRunning === 'answer'
                   ? '正在检索证据并生成综合回答…'
-                  : '正在检索本地租房法规与当前工作区文档…'
+                  : '正在检索租房法规与当前工作区文档…'
               }}
             </span>
           </div>
@@ -700,7 +733,7 @@ function setPasteDocType(kind: DocType) {
                   {{
                     panelState.lastMode === 'answer'
                       ? '综合回答（用户显式触发）'
-                      : '仅本地检索（未调用对话模型）'
+                      : '仅检索证据（未调用对话模型）'
                   }}
                 </span>
                 <span class="v2-kb-chip">
@@ -717,6 +750,13 @@ function setPasteDocType(kind: DocType) {
                   {{ chip }}
                 </span>
               </div>
+              <p
+                v-if="retrievalBackendNotice"
+                class="v2-kb-stale-note"
+                role="note"
+              >
+                {{ retrievalBackendNotice }}
+              </p>
               <p v-if="isResultStale" class="v2-kb-stale-note" role="note">
                 查询条件已修改，以下仍为上一次“{{
                   activeResult.query
@@ -892,7 +932,7 @@ function setPasteDocType(kind: DocType) {
             <Search :size="18" aria-hidden="true" />
             <p>输入问题后点击“检索证据”</p>
             <span>
-              打开面板不会自动调用对话模型；无模型时也可查阅本地法规库与当前工作区文档。
+              打开面板不会自动调用对话模型；无模型时也可检索法规库与当前工作区文档。
             </span>
           </div>
         </section>
@@ -1423,7 +1463,7 @@ function setPasteDocType(kind: DocType) {
 
       <footer class="v2-kb-footer">
         <p class="v2-kb-footer-note">
-          检索结果仅来自本地法规语料与当前工作区文档；无运行时演示答案，不自动调用模型。
+          检索数据来自内置法规语料与当前工作区文档；若启用在线向量或重排序，查询与文档片段可能发送至所配服务商。无运行时演示答案，不自动调用对话模型。
         </p>
         <button type="button" class="v2-kb-btn-secondary" @click="close">
           关闭
@@ -1553,6 +1593,12 @@ function setPasteDocType(kind: DocType) {
   color: var(--warning-text);
 }
 
+.v2-kb-chip.is-accent {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--brand-text);
+}
+
 .v2-kb-banner {
   display: flex;
   align-items: flex-start;
@@ -1581,6 +1627,12 @@ function setPasteDocType(kind: DocType) {
   border-color: var(--error-border);
   background: var(--error-soft);
   color: var(--error-text);
+}
+
+.v2-kb-banner.is-accent {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--brand-text);
 }
 
 .v2-kb-banner-copy {

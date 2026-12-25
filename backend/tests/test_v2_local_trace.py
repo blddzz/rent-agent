@@ -1593,6 +1593,7 @@ def test_v2_app_lifespan_restart_and_relative_sqlite_protected_path(
                 model_settings=settings,
             )
             for idx in range(2):
+                previous_files = set(good_trace.glob("dev-*.jsonl"))
                 with TestClient(app) as client:
                     sess = client.post(
                         "/api/workspaces/default/sessions", json={}
@@ -1614,10 +1615,13 @@ def test_v2_app_lifespan_restart_and_relative_sqlite_protected_path(
                             break
                         threading.Event().wait(0.01)
 
-            files = list(good_trace.glob("dev-*.jsonl"))
-            assert len(files) == 1
-            events = _read_jsonl(files[0])
-            assert len([e for e in events if e["event"] == "http_attempt"]) == 2
+                # Each lifespan rebuilds the model provider and its trace recorder.
+                files = set(good_trace.glob("dev-*.jsonl"))
+                assert previous_files < files
+                (new_file,) = files - previous_files
+                events = _read_jsonl(new_file)
+                attempts = [e for e in events if e["event"] == "http_attempt"]
+                assert [e["status_code"] for e in attempts] == [200]
     finally:
         server.shutdown()
         server.server_close()

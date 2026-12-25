@@ -1,5 +1,5 @@
-.local/
 .scratch/
+.local/
 .env
 .env.*
 !.env.example
@@ -9,8 +9,6 @@ __pycache__/
 .ruff_cache/
 node_modules/
 dist/
-
-.scratch/
-.local/
 .mypy_cache/
 *.log
+backend/evals/results/
